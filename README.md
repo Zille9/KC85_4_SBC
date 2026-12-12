@@ -29,7 +29,7 @@ Getestet auf ESP32-Boards mit PSRAM (z. B. Olimex ESP32-SBC-FabGL / TTGO VGA32):
 
 ## SD-Karten-Struktur
 
-Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an und kopiere die benötigten ROM-Dateien hinein (ROMs sind nicht Teil dieses Repositories):
+Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an und kopiere deine KC85 Dateien hinein:
 
 ```text
 /KC85/
