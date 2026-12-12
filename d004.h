@@ -4,6 +4,7 @@
 #include "fabgl.h"
 #include "emudevs/Z80.h"
 #include "z80ctc.h"
+#include "kc85_roms.h"
 
 #ifndef Z80_IORQ
 #define Z80_IORQ (1ULL << 26)
@@ -23,7 +24,8 @@ class KC85D004 {
     uint8_t latch_f4  = 0x00;  // KC-Port 0xF4: Bit 0=Run, Bit 1=Dauer-Reset, Bit 2=Reset, Bit 3=NMI
     bool cpu_running  = false; // Läuft die D004-Z80-CPU?
 
-    uint8_t* rom_boot   = nullptr; // 8 KB D004-ROM (KC-Seite)
+    const uint8_t* rom_boot = D004_rom; // 8 KB D004-ROM (KC-Seite)
+
     uint8_t* ram        = nullptr; // 64 KB D004-RAM (0x0000..0xFBFF dRAM + 0xFC00..0xFFFF Koppel-RAM)
     uint8_t* koppel_ram = nullptr; // Zeiger auf ram + 0xFC00 (1 KB gemeinsames Koppel-RAM)
 
@@ -394,26 +396,13 @@ class KC85D004 {
         return;
       }
     }
-    // --- Initialisierung & Diskimage einlegen ---
+
     bool begin(bool sd_ok) {
-      if (!rom_boot) rom_boot = (uint8_t*)ps_calloc(1, 0x2000);
-      if (!ram)      ram      = (uint8_t*)ps_calloc(1, 0x10000);
-      if (!rom_boot || !ram) return false;
+      if (!ram) ram = (uint8_t*)ps_calloc(1, 0x10000);
+      if (!ram) return false;
       koppel_ram = ram + 0xFC00;
-      if (sd_ok && SD.exists("/KC85/D004_32.ROM")) {
-        File f = SD.open("/KC85/D004_32.ROM", FILE_READ);
-        if (f) {
-          size_t fsize = f.size();
-          size_t r = f.read(rom_boot, 0x2000);
-          f.close();
-          enabled = (r == 0x2000);
-          Serial.printf("D004_32.ROM: Groesse=%u, Gelesen=%u, Enabled=%d, Start=%02X %02X %02X\n",
-                        (unsigned)fsize, (unsigned)r, enabled ? 1 : 0,
-                        rom_boot[0], rom_boot[1], rom_boot[2]);
-        }
-      } else {
-        Serial.println("FEHLER: /KC85/D004_32.ROM nicht gefunden!");
-      }
+      enabled = (rom_boot != nullptr);
+
       upd765_desc_t desc = {};
       desc.seektrack_cb  = cbSeekTrack;
       desc.seeksector_cb = cbSeekSector;
@@ -428,7 +417,6 @@ class KC85D004 {
       reset();
       return enabled;
     }
-
 
     void reset() {
       ctrl_byte   = 0x00;

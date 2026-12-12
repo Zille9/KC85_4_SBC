@@ -29,6 +29,8 @@
 #include "z80ctc.h"
 #include "devdrivers/soundgen.h"
 #include "D004.h"
+#include "kc85_roms.h"
+
 KC85D004 d004;
 // Peripherie-Instanzen 1x PIO & 1x CTC
 z80pio_t pio;
@@ -45,7 +47,7 @@ static bool     ctc2_reset_acc   = false;
 
 #define SD_CS_PIN   13
 #define SD_MOSI_PIN 12
-#define SD_MISO_PIN 35
+#define SD_MISO_PIN 35  //2 bei TTGO-VGA
 #define SD_SCK_PIN  14
 
 static SPIClass sdSPI(HSPI);
@@ -84,9 +86,12 @@ KC85PioSound kc_pio_sound;
 // KC85/4 Speicher im PSRAM
 uint8_t* kc_ram     = nullptr; // 64 KB Arbeitsspeicher
 uint8_t* kc_irm     = nullptr; // 64 KB Videospeicher (4 Bänke à 16 KB)
-uint8_t* rom_caos_e = nullptr; // 8 KB (E000-FFFF)
-uint8_t* rom_caos_c = nullptr; // 4 KB (C000-DFFF)
-uint8_t* rom_basic  = nullptr; // 8 KB (C000-DFFF)
+const uint8_t* rom_caos_e = caos42e_rom;
+const uint8_t* rom_caos_c = caos42c_rom;
+const uint8_t* rom_basic  = basic_rom;
+//uint8_t* rom_caos_e = nullptr; // 8 KB (E000-FFFF)
+//uint8_t* rom_caos_c = nullptr; // 4 KB (C000-DFFF)
+//uint8_t* rom_basic  = nullptr; // 8 KB (C000-DFFF)
 
 // KC85/4 Schalt-Register
 uint8_t pio_a = 0x05; // Reset-Default: CAOS E000 + IRM aktiv
@@ -783,7 +788,7 @@ bool insertROMModule(const String& path, int slot_idx = -1, bool warmstart = fal
   return true;
 }
 
-
+/*
 // Lädt eine rohe ROM-Datei (z. B. 8192 Bytes) aus /KC85/
 bool loadROM(const char* filename, uint8_t* dest, size_t size) {
   if (!sd_ready) return false;
@@ -800,7 +805,7 @@ bool loadROM(const char* filename, uint8_t* dest, size_t size) {
   Serial.printf("ROM geladen: %s (%d Bytes)\n", fullPath.c_str(), r);
   return r == size;
 }
-
+*/
 // Lädt eine .KCC-Datei (überspringt 128-Byte-Header) aus /KC85/
 bool loadKCC(const char* filename, uint8_t* dest, size_t maxSize) {
   if (!sd_ready) return false;
@@ -1836,9 +1841,9 @@ void setup() {
   //rom_caos_e = (uint8_t*)heap_caps_calloc(1, 0x2000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   //rom_caos_c = (uint8_t*)heap_caps_calloc(1, 0x1000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   //rom_basic  = (uint8_t*)heap_caps_calloc(1, 0x2000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  rom_caos_e = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (E000 - FFFF)
-  rom_caos_c = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (C000 - DFFF)
-  rom_basic  = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (C000 - DFFF)
+  //rom_caos_e = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (E000 - FFFF)
+  //rom_caos_c = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (C000 - DFFF)
+  //rom_basic  = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (C000 - DFFF)
 
   // 64 KB pro Modul-Schacht im PSRAM für M011 / 64K-RAM / 256K):
   for (int i = 0; i < 4; i++) {
@@ -1852,6 +1857,13 @@ void setup() {
   sdSPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
   if (SD.begin(SD_CS_PIN, sdSPI)) {
     sd_ready = true;
+  }
+  system_ready = true;
+  
+  /*
+  sdSPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+  if (SD.begin(SD_CS_PIN, sdSPI)) {
+    sd_ready = true;
     //bool okE = loadROM("CAOS48E.ROM", rom_caos_e, 0x2000);
     bool okE = loadROM("CAOS42E.ROM", rom_caos_e, 0x2000);
 
@@ -1859,7 +1871,7 @@ void setup() {
     bool okC = loadROM("CAOS42C.ROM", rom_caos_c, 0x1000);
     bool okb = loadROM("BASIC.ROM",   rom_basic , 0x2000);
     system_ready = (okE && okC);
-  }
+  }*/
 
 
 
