@@ -60,8 +60,8 @@ Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an und kopiere die
 ### D004 & MicroDOS starten
 
 1. Stelle sicher, dass `/KC85/WORK.IMG` auf der SD-Karte liegt.
-2. Starte den KC85/4 mit CAOS 4.2 und blende das D004-System per `SWITCH FC C5` (inkl. Koppel-RAM) ein.
-3. Starte den Bootvorgang über das D004-ROM (`JUMP FC` bzw. `FC J`).
+2. Starte den KC85/4 mit CAOS 4.2, das D004-System wird automatisch eingebunden.
+3. Starte den Bootvorgang über das D004-ROM (`JUMP FC` bzw. `J FC`).
 
 ## Bekannte Einschränkungen
 
@@ -77,4 +77,4 @@ Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an und kopiere die
 
 ## Lizenz & Hinweise
 
-Der Emulator-Quellcode steht unter der **MIT-Lizenz** (siehe `LICENSE`). Die Original-ROMs (`CAOS42E.ROM`, `CAOS42C.ROM`, `BASIC.ROM`) sowie Diskimages unterliegen den jeweiligen Rechten ihrer Urheber und müssen separat bereitgestellt werden.
+Der Emulator-Quellcode steht unter der **MIT-Lizenz** (siehe `LICENSE`). 
