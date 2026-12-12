@@ -33,9 +33,6 @@ Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an und kopiere die
 
 ```text
 /KC85/
-├── CAOS42E.ROM     # 8 KB System-ROM (0xE000–0xFFFF)
-├── CAOS42C.ROM     # 4 KB System-ROM (0xC000–0xDFFF)
-├── BASIC.ROM       # 8 KB HC-BASIC-ROM (0xC000–0xDFFF)
 ├── WORK.IMG        # Diskimage für D004-Laufwerk 0 (MicroDOS)
 └── ...             # Eigene .KCC, .SSS, .KCB und .ROM Dateien
 ```
