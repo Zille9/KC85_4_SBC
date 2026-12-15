@@ -5,20 +5,21 @@
 //              aktiver Bereich: 320x256Pixel                                      //
 //              100% - Originalgeschwindigkeit, Soundausgabe GPIO25                //
 //              für TTGO VGA32, Olimex-SBC                                         //
-//              48kB Ram (Vollausbau mit 2 Ram-Moduen)                             //
-//              ROM-Basic, SD-Kartenanbindung (F12-load und  F11-save)             //
+//              48kB Ram (Vollausbau mit 2 Ram-Moduen + ROM-Basic)                 //
 //              Modulemulation (10, 14, 18, 1C) mit F4                             //
 //              Turbomodus An/Aus - F5 (Normal/2fach)                              //
 //              ESP32-Reset     - F6                                               //
+//              D004  ON/OFF    - F7                                               //
 //              Sound ON/OFF    - F8                                               //
 //              Speichermonitor - F9                                               //
 //              F10-Warmstart Shift+F10-KC85-Hardwarereset                         //
+//              SD-Kartenanbindung (F12-load und  F11-save - nur SSS)              //
 //              Laden von KCC, SSS, ROM - Dateien                                  //
 //              D004-Floppy-Emulation mit Microdos-Diskette (J FC)                 //
 //              ROM-Module über SD-Karte, RAM-Module Auswahl 16KB, 64KB 256KB      //
-//                                                                                 //
+//              *** beide Boulderdash-Varianten funktionieren ***                  //
 //              programmiert von @Zille9 11/2026                                   //
-//                                                                                 //
+//                        14.12.2026                                               //
 //                                                                                 //
 /////////////////////////////////////////////////////////////////////////////////////
 
@@ -31,14 +32,13 @@
 #include "D004.h"
 #include "kc85_roms.h"
 
-KC85D004 d004;
+KC85D004 d004;  //Floppy-Emulation
 // Peripherie-Instanzen 1x PIO & 1x CTC
 z80pio_t pio;
 z80ctc_t ctc;
 // Oben bei deinen globalen Sound-Variablen definieren:
 static bool     ctc2_irq_enabled = true;
 static uint32_t ctc2_period_us   = 20000; // Standard: 50 Hz = 20.000 µs (CAOS)
-static bool     ctc2_reset_acc   = false;
 
 #include <SPI.h>
 #include <SD.h>
@@ -58,30 +58,17 @@ uint8_t* tape_buf  = nullptr;
 size_t   tape_size = 0;
 size_t   tape_pos  = 0;
 
-
 fabgl::VGA16Controller DisplayController;
 fabgl::PS2Controller   PS2Controller;
 fabgl::Keyboard        Keyboard;
 fabgl::Z80             cpu;
 // FabGL 2-Kanal-Soundgenerator (GPIO 25 = DAC1 auf Olimex ESP32-SBC-FabGL)
 fabgl::SoundGenerator          SoundGenerator(16384, GPIO_NUM_25, fabgl::SoundGenMethod::DAC);
-fabgl::SquareWaveformGenerator kc_tone0;
+fabgl::TriangleWaveformGenerator kc_tone0;  //Versuch mit Dreieck
 fabgl::SquareWaveformGenerator kc_tone1;
 static bool sound_enabled = true;
 static int  sound_ticks_left = 0;
 static bool sound_infinite   = false;
-static uint32_t sound_stop_us = 0; // Zeitstempel in µs, wann ein kurzer Effekt-Ton endet (0 = inaktiv)
-
-class KC85PioSound : public fabgl::WaveformGenerator {
-  public:
-    volatile int8_t level = 0;
-    void setFrequency(int value) override {}
-    int getSample() override {
-      return level;
-    }
-};
-
-KC85PioSound kc_pio_sound;
 
 // KC85/4 Speicher im PSRAM
 uint8_t* kc_ram     = nullptr; // 64 KB Arbeitsspeicher
@@ -89,9 +76,6 @@ uint8_t* kc_irm     = nullptr; // 64 KB Videospeicher (4 Bänke à 16 KB)
 const uint8_t* rom_caos_e = caos42e_rom;
 const uint8_t* rom_caos_c = caos42c_rom;
 const uint8_t* rom_basic  = basic_rom;
-//uint8_t* rom_caos_e = nullptr; // 8 KB (E000-FFFF)
-//uint8_t* rom_caos_c = nullptr; // 4 KB (C000-DFFF)
-//uint8_t* rom_basic  = nullptr; // 8 KB (C000-DFFF)
 
 // KC85/4 Schalt-Register
 uint8_t pio_a = 0x05; // Reset-Default: CAOS E000 + IRM aktiv
@@ -102,7 +86,9 @@ bool     c000_ram_mode  = false;
 bool     c000_in_caos   = false;
 uint16_t c000_return_pc = 0;
 static int irm_wait_cycles = 0;
-
+static uint8_t ctc_int_vec_base = 0xE8; // CAOS-Default: Kanal 2 -> 0xE8 + 4 = 0xEC
+uint8_t* kc_ram8 = nullptr; // 4 x 16 KB Segmente für 0x8000..0xBFFF (io84 Bits 5..4)
+uint8_t ram8_ctrl = 0x00;
 
 struct KC85UserSlot {
   uint8_t  slot_addr;  // 0x10, 0x14, 0x18, 0x1C
@@ -119,8 +105,6 @@ KC85UserSlot user_slots[4] = {
   { 0x18, nullptr, 0, 0xFF, 0x00 },
   { 0x1C, nullptr, 0, 0xFF, 0x00 }
 };
-
-
 
 // CHIPS Bus-Pin-Definitionen für z80pio.h und z80ctc.h
 #ifndef Z80_IORQ
@@ -245,7 +229,7 @@ void setupKCPalette() {
 }
 
 void showKC85OSD(const char* msg, int duration_ms = 1500) {
-  snprintf(osd_text, sizeof(osd_text), " %-36s ", msg);
+  snprintf(osd_text, sizeof(osd_text), " %-39s ", msg);
   osd_frames = duration_ms / 20; // 20 ms pro Frame (50 Hz)
 }
 
@@ -336,8 +320,12 @@ uint8_t pio_io(bool is_write, uint8_t port, uint8_t data) {
     if (port == 0x88) pio_a = data;
     if (port == 0x89) {
       pio_b = data;
-      // Bit 7 (oder Bit 7 ^ Bit 5 je nach KC-Routine) steuert den 1-Bit-Lautsprecher!
-      kc_pio_sound.level = (data & 0x80) ? 55 : -55;
+      // Lautstärke ohne Bit-0-Stummschaltung (Bits 1..3 Low-Aktiv: 0 = laut, 7 = leise)
+      uint8_t att = (data >> 1) & 0x07;
+      int vol = ((7 - att) * 45) / 7;
+      if (vol < 10) vol = 10; // Mindestlautstärke, damit nie komplett stumm
+      kc_tone0.setVolume(vol);
+      kc_tone1.setVolume(vol);
     }
   } else {
     pins |= Z80_RD;
@@ -345,20 +333,22 @@ uint8_t pio_io(bool is_write, uint8_t port, uint8_t data) {
 
   pins = z80pio_tick(&pio, pins);
 
-  if (!is_write) {
-    if (port == 0x88) return pio_a;
-    if (port == 0x89) return pio_b;
+  if (is_write && (port == 0x8A || port == 0x8B)) {
+    pio_a = pio.port[Z80PIO_PORT_A].output;
+    pio_b = pio.port[Z80PIO_PORT_B].output;
   }
+
   return Z80_GET_DATA(pins);
 }
 
 
-
 uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
-  static bool     expect_tc[4] = { false, false, false, false };
-  static uint16_t prescaler[4] = { 16, 16, 16, 16 };
+  static bool     expect_tc[4]   = { false, false, false, false };
+  static uint16_t prescaler[4]   = { 16, 16, 16, 16 };
   static bool     ch2_tone_timer = false;
   static bool     ch2_is_counter = false;
+  static uint32_t last_freq0     = 0;
+  static uint32_t last_freq1     = 0;
 
   uint64_t pins = Z80CTC_CE | Z80_IORQ;
   if (port & 0x01) pins |= Z80CTC_CS0;
@@ -376,7 +366,7 @@ uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
       if (ch == 2 && ch2_tone_timer) {
         ch2_tone_timer = false;
         if (ch2_is_counter) {
-          // Normaler 50-Hz-CAOS-Ton (z. B. BEEP / Runterzählen)
+          // 50-Hz-Counter-Mode (CAOS BEEP / ERROR-Beep / UP 35H)
           if (data == 0) {
             sound_infinite   = true;
             sound_ticks_left = 0;
@@ -385,28 +375,35 @@ uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
             sound_ticks_left = data;
           }
         } else {
-          // Schneller Spiel-Effekt (Timer-Mode): Ablaufzeit direkt in Mikrosekunden setzen!
+          // Timer-Mode (Spieleffekte wie Diamanten): nach 1 Frame (20 ms) sauber beenden
           sound_infinite   = false;
-          sound_ticks_left = 0;
-          uint32_t step_us = (tc * prescaler[2] * 1000000ULL) / 1773447UL;
-          if (step_us < 1000) step_us = 1000; // 1 ms pro Tonhöhenschritt (statt 20 ms!)
-          sound_stop_us = micros() + step_us;
+          sound_ticks_left = 1;
         }
       } else if (ch == 0 || ch == 1) {
-        uint32_t freq = 1773447UL / (2UL * prescaler[ch] * tc);
+        uint32_t base_clk = (prescaler[ch] == 1) ? 875000UL : 1750000UL;
+        uint32_t freq     = base_clk / (2UL * prescaler[ch] * tc);
+
         if (ch == 0) {
-          if (sound_enabled && freq >= 20 && freq <= 14000) {
-            kc_tone0.setFrequency(freq);
+          if (sound_enabled && freq >= 15 && freq <= 18000) {
+            if (freq != last_freq0) {
+              kc_tone0.setFrequency(freq);
+              last_freq0 = freq;
+            }
             kc_tone0.enable(true);
           } else {
             kc_tone0.enable(false);
+            last_freq0 = 0;
           }
         } else {
-          if (sound_enabled && freq >= 20 && freq <= 14000) {
-            kc_tone1.setFrequency(freq);
+          if (sound_enabled && freq >= 15 && freq <= 18000) {
+            if (freq != last_freq1) {
+              kc_tone1.setFrequency(freq);
+              last_freq1 = freq;
+            }
             kc_tone1.enable(true);
           } else {
             kc_tone1.enable(false);
+            last_freq1 = 0;
           }
         }
       }
@@ -419,25 +416,33 @@ uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
       expect_tc[ch] = ((data & 0x04) != 0);
 
       if (ch == 2) {
-        ch2_is_counter = ((data & 0x40) != 0);
-        ch2_tone_timer = ((data & 0x04) != 0);
-        if (data == 0x03) {
+        ctc2_irq_enabled = ((data & 0x80) != 0);
+        ch2_is_counter   = ((data & 0x40) != 0);
+        ch2_tone_timer   = ((data & 0x04) != 0);
+        if (data == 0x03 || ((data & 0x02) && !(data & 0x04))) {
           sound_ticks_left = 0;
           sound_infinite   = false;
           kc_tone0.enable(false);
           kc_tone1.enable(false);
+          last_freq0 = 0;
+          last_freq1 = 0;
         }
       }
 
-      if ((data & 0x02) && !(data & 0x04)) {
-        if (ch == 0) kc_tone0.enable(false);
-        if (ch == 1) kc_tone1.enable(false);
+      if (data & 0x02) {
+        if (ch == 0) {
+          kc_tone0.enable(false);
+          last_freq0 = 0;
+        }
+        if (ch == 1) {
+          kc_tone1.enable(false);
+          last_freq1 = 0;
+        }
       }
     }
   } else {
     pins |= Z80_RD;
   }
-
   pins = z80ctc_tick(&ctc, pins);
   return Z80_GET_DATA(pins);
 }
@@ -498,8 +503,13 @@ int readByte(void* context, int address) {
 
   // 7. Internes Basis-RAM0 (0000-3FFF hat immer Vorrang vor externen Modulen)
   if (addr < 0x4000) {
+    if (pio_a == 0x00 && addr >= 0x0800 && addr < 0x1E00 &&
+        user_slots[0].id_byte == 0xF6 && user_slots[0].data) {
+      return user_slots[0].data[0x4000UL + addr];
+    }
     return kc_ram[addr];
   }
+
 
   // 8. Externe Modulschächte (0x10 -> 0x14 -> 0x18 -> 0x1C)
   for (int i = 0; i < 4; i++) {
@@ -509,8 +519,17 @@ int readByte(void* context, int address) {
     }
   }
 
-  // 9. Internes RAM4 & RAM8 (4000-BFFF, wenn kein Modul dort aktiv ist)
+  // 9. Grund-RAM ab 0x4000..0xBFFF (inkl. internem 64 KB RAM8 ab 0x8000 über PIO B Bit 5 + IO 84h Bits 5..4)
+  if (addr < 0x8000) {
+    return kc_ram[addr];
+  }
+
   if (addr < 0xC000) {
+    if (kc_ram8 && ((pio_b & 0x20) || (ram8_ctrl & 0x01))) {
+      uint8_t bank = (ram8_ctrl & 0x01) ? ((ram8_ctrl >> 4) & 0x03) : ((io84 >> 4) & 0x03);
+      uint32_t seg = (uint32_t)bank << 14;
+      return kc_ram8[seg + (addr - 0x8000)];
+    }
     return kc_ram[addr];
   }
 
@@ -518,10 +537,6 @@ int readByte(void* context, int address) {
   if (addr >= 0xC000 && addr < 0xE000 && ((io86 & 0x01) || (io86 & 0x40))) {
     return kc_ram[addr];
   }
-  /*if (addr >= 0xC000 && addr < 0xE000 && (io86 & 0x01)) {
-    return kc_ram[addr];
-  }*/
-
   return 0xFF;
 }
 
@@ -529,7 +544,6 @@ int readByte(void* context, int address) {
 void writeByte(void* context, int address, int value) {
   uint16_t addr = address & 0xFFFF;
   uint8_t  val  = value & 0xFF;
-
 
   // 1. IRM / Bildspeicher 8000-BFFF (wenn aktiv, fängt Schreibzugriffe ab)
   if (addr >= 0x8000 && addr < 0xC000 && (pio_a & 0x04)) {
@@ -561,8 +575,21 @@ void writeByte(void* context, int address, int value) {
     }
   }
 
-  // 4. Internes RAM4 & RAM8 (4000-BFFF, wenn IRM aus und kein RAM-Modul dort aktiv)
+  // 3a. Internes RAM4 (4000-7FFF) & RAM8 (8000-BFFF in 4 x 16 KB Segmenten über io84 Bits 5..4)
+  if (addr < 0x8000) {
+    kc_ram[addr] = val;
+    return;
+  }
+
+  // 4. Grund-RAM bis 0xBFFF (inkl. internem 64 KB RAM8 ab 0x8000)
   if (addr < 0xC000) {
+    if (kc_ram8 && ((pio_b & 0x20) || (io86 & 0x01))) {
+      if ((pio_b & 0x40) || (io86 & 0x02)) {
+        uint32_t seg = (uint32_t)((io84 >> 4) & 0x03) << 14;
+        kc_ram8[seg + (addr - 0x8000)] = val;
+      }
+      return;
+    }
     kc_ram[addr] = val;
     return;
   }
@@ -572,11 +599,6 @@ void writeByte(void* context, int address, int value) {
     kc_ram[addr] = val;
     return;
   }
-
-/*  if (addr >= 0xC000 && addr < 0xE000 && (io86 & 0x03) == 0x03) {
-    kc_ram[addr] = val;
-    return;
-  }*/
 }
 
 
@@ -589,7 +611,7 @@ void writeWord(void* context, int address, int value) {
   writeByte(context, address + 1, (value >> 8) & 0xFF);
 }
 
-// --- ANGEPASSTE I/O-CALLBACKS FÜR fabgl::Z80 ---
+
 int readIO(void* context, int address) {
   uint8_t port = address & 0xFF;
 
@@ -597,12 +619,6 @@ int readIO(void* context, int address) {
   if (port >= 0xF0 && port <= 0xF4 && d004.enabled) {
     return d004.kcReadIO(address & 0xFFFF);
   }
-  /*if (port >= 0xF0 && port <= 0xF4 && d004.enabled) {
-    uint8_t slot = (address >> 8) & 0xFF;
-    if (slot == 0) slot = cpu.readRegByte(Z80_B);
-    return d004.kcReadIO(((uint16_t)slot << 8) | port);
-
-    }*/
 
   if (port == 0x80) {
     uint8_t slot = (address >> 8) & 0xFF;
@@ -622,8 +638,12 @@ int readIO(void* context, int address) {
   if (port == 0x88) return pio_a;
   if ((port & 0xFC) == 0x88) return pio_io(false, port, 0);
   if ((port & 0xFC) == 0x8C) return ctc_io(false, port, 0);
+  if (port == 0x55) return 0xFF;          // keine RTC auf Port 55H
+  if (port == 0x5F) return 0x08;          // GIDE-Status: BSY=0 (Bit 7), DRQ=1 (Bit 3)
+  if ((port & 0xF0) == 0x50) return 0x00; // übrige GIDE-Ports
   return 0xFF;
 }
+
 
 void writeIO(void* context, int address, int value) {
   uint8_t port = address & 0xFF;
@@ -634,17 +654,10 @@ void writeIO(void* context, int address, int value) {
     return;
   }
 
-  /*  if (port >= 0xF0 && port <= 0xF4 && d004.enabled) {
-      uint8_t slot = (address >> 8) & 0xFF;
-      if (slot == 0) slot = cpu.readRegByte(Z80_B);
-      d004.kcWriteIO(((uint16_t)slot << 8) | port, val);
-      return;
-    }*/
-
-
   if (port == 0x80) {
     uint8_t slot = (address >> 8) & 0xFF;
     if (slot == 0) slot = cpu.readRegByte(Z80_B);
+
     if (slot == 0xFC && d004.enabled) {
       d004.ctrl_byte = val;
       return;
@@ -658,7 +671,7 @@ void writeIO(void* context, int address, int value) {
 
     // Interner Schacht 0C: RAM8 (Steuerbyte steuert io86 Bits 0..6, CAOS-C Bit 7 bleibt erhalten)
     if (slot == 0x0C) {
-      io86 = (io86 & 0x80) | (val & 0x7F);
+      ram8_ctrl = val;
       return;
     }
 
@@ -788,26 +801,9 @@ bool insertROMModule(const String& path, int slot_idx = -1, bool warmstart = fal
   return true;
 }
 
-/*
-// Lädt eine rohe ROM-Datei (z. B. 8192 Bytes) aus /KC85/
-bool loadROM(const char* filename, uint8_t* dest, size_t size) {
-  if (!sd_ready) return false;
-
-  String fullPath = String("/KC85/") + filename;
-  File f = SD.open(fullPath.c_str(), FILE_READ);
-  if (!f) {
-    Serial.printf("FEHLER: %s nicht gefunden!\n", fullPath.c_str());
-    return false;
-  }
-
-  size_t r = f.read(dest, size);
-  f.close();
-  Serial.printf("ROM geladen: %s (%d Bytes)\n", fullPath.c_str(), r);
-  return r == size;
-}
-*/
 // Lädt eine .KCC-Datei (überspringt 128-Byte-Header) aus /KC85/
-bool loadKCC(const char* filename, uint8_t* dest, size_t maxSize) {
+/*
+  bool loadKCC(const char* filename, uint8_t* dest, size_t maxSize) {
   if (!sd_ready) return false;
 
   String fullPath = String("/KC85/") + filename;
@@ -822,8 +818,8 @@ bool loadKCC(const char* filename, uint8_t* dest, size_t maxSize) {
   f.close();
   Serial.printf("KCC geladen: %s (%d Bytes)\n", fullPath.c_str(), r);
   return r > 0;
-}
-
+  }
+*/
 
 // Durchsucht einen Speicherbereich nach KC-Menüpunkten (0x7F 0x7F "NAME" 0x01)
 // und gibt bei einem oder mehreren Treffern eine Auswahl (oder startet direkt bei 1 Treffer)
@@ -845,7 +841,6 @@ uint16_t selectKC85MenuEntry(const uint8_t* buf, size_t len, uint16_t base_addr)
         entries[count].name[n++] = (char)buf[p++];
       }
       entries[count].name[n] = '\0';
-      // Echte KC-Menüköpfe enden mit 0x01 (nicht 0x00 wie interne Treibernamen!)
       if (n >= 2 && p < len && buf[p] == 0x01) {
         entries[count].start_addr = base_addr + p + 1;
         count++;
@@ -860,13 +855,11 @@ uint16_t selectKC85MenuEntry(const uint8_t* buf, size_t len, uint16_t base_addr)
   int sel = 0;
   auto kb = PS2Controller.keyboard();
   while (true) {
-    // 1. Komplette Box mit solidem blauen Hintergrund über das SD-Menü zeichnen!
     drawKC85MenuText(3, 5, "  PROGRAMM AUSWAEHLEN (0xC000)    ", 6, 0);
     for (int r = 0; r < count + 2; r++) {
       drawKC85MenuText(3, 6 + r, "                                  ", 7, 1);
     }
 
-    // 2. Einträge kompakt untereinander zeichnen
     for (int i = 0; i < count; i++) {
       char line[36];
       snprintf(line, sizeof(line), " %c %-16s (%04X)        ",
@@ -915,7 +908,7 @@ bool loadKCCProgram(const char* path) {
     payload_len = eadr - aadr;
   }
 
-  // 1. Sonderfall: Programme für 0xC000..0xDFFF (z. B. DEVELOPM.KCC)
+  // 1. Sonderfall: Programme für 0xC000..0xDFFF
   if (aadr >= 0xC000 && aadr < 0xE000) {
     if ((uint32_t)aadr + payload_len > 0xE000) {
       payload_len = 0xE000 - aadr;
@@ -959,10 +952,9 @@ bool loadKCCProgram(const char* path) {
   }
 
   // 2. Normale KCC-Programme (0x0100 .. 0xBFFF) – exakt wie im Original!
-  if ((uint32_t)aadr + payload_len > 0xC000) {
-    payload_len = 0xC000 - aadr;
+  if ((uint32_t)aadr + payload_len > 0xE000) {
+    payload_len = 0xE000 - aadr;
   }
-
   f.read(kc_ram + aadr, payload_len);
   f.close();
 
@@ -1092,12 +1084,11 @@ bool loadSSS(const char* path) {
   *(kc_ram + 0x03E6) = 0x03;
   *(kc_ram + 0x03D5) = 0x00;
 
-
   return (basic_end > basic_start);
 }
 
 
-// Liest den nächsten 128-Byte-Nutzdatenblock aus einem KC85-Kassetten-Container
+// Liest den nächsten 128-Byte-Nutzdatenblock aus KC85-Kassetten-Container
 // Gibt true zurück, wenn ein Block gelesen wurde; is_last = true beim Abschlussblock (0xFF)
 bool readNextTapeBlock(uint8_t* dest128, bool& is_last) {
   if (!tape_buf || tape_pos >= tape_size) return false;
@@ -1177,8 +1168,8 @@ bool loadTapeContainer(const char* path) {
     write_ptr += 128;
   }
 
-  Serial.printf("Container geladen: %s (Teil 1: 0x%04X..0x%04X, Start=0x%04X, Rest=%u Bytes)\n",
-                path, aadr, eadr, sadr, (unsigned)(tape_size - tape_pos));
+  /*Serial.printf("Container geladen: %s (Teil 1: 0x%04X..0x%04X, Start=0x%04X, Rest=%u Bytes)\n",
+                path, aadr, eadr, sadr, (unsigned)(tape_size - tape_pos));*/
 
   if (arg_count >= 3 && sadr >= 0x0100 && sadr < 0xE000) {
     pio_a = 0x0B;
@@ -1268,7 +1259,7 @@ void loadKC85FileList(std::vector<String>& files) {
 
 void drawKC85MenuText(int col_start, int row, const char* text, uint8_t fg, uint8_t bg) {
   if (row < 0 || row >= 39) return;
-  const uint8_t* font = fabgl::FONT_8x8.data;
+  const uint8_t* font = fabgl::FONT_6x8.data;
   int len = strlen(text);
 
   for (int glyph_y = 0; glyph_y < 8; glyph_y++) {
@@ -1328,14 +1319,12 @@ void openKC85SDMenu() {
   kc_tone0.enable(false);
   kc_tone1.enable(false);
 
-
   // 1. Menü-Rahmen & Ladehinweis SOFORT zeichnen, bevor die SD-Karte gelesen wird
   drawKC85MenuText(2, 3, "   KC 85/4 SD-KARTE (/KC85)         ", 6, 0);
   for (int i = 0; i < 20; i++) {
     drawKC85MenuText(2, 4 + i, "                                    ", 7, 4);
   }
   drawKC85MenuText(2, 24, " LESE VERZEICHNIS /KC85 ...         ", 6, 4);
-
 
   std::vector<String> files;
   loadKC85FileList(files);
@@ -1656,7 +1645,7 @@ inline bool resolveUserSlot(const KC85UserSlot& slot, uint16_t addr, uint32_t& p
     case 0x01: // Autostart-ROM (z. B. M033 TYPESTAR: 2x 8K Blöcke, Layout AA0SxxxM)
       mod_base = (uint16_t)(slot.ctrl & 0xC0) << 8;
       win_size = 0x2000; // 8 KB Fenster
-      bank = ((slot.ctrl >> 4) | (slot.ctrl >> 2)) & 0x01; //bank     = ((slot.ctrl >> 4) ^ (slot.ctrl >> 2)) & 0x01; // Bit 4 oder 2 schaltet zwischen Bank 0 und Bank 1
+      bank = ((slot.ctrl >> 4) | (slot.ctrl >> 2)) & 0x01;
       break;
 
     case 0xFB: // 8K ROM (M012, M026, M027) -> Bits 7..5 = Basisadresse
@@ -1670,10 +1659,18 @@ inline bool resolveUserSlot(const KC85UserSlot& slot, uint16_t addr, uint32_t& p
       win_size = 0x4000;
       break;
 
-    case 0xF6: // 64K RAM (M011) -> Bits 7..6 = Basis, Bits 3..2 = Bank (0..3)
-      mod_base = (uint16_t)(slot.ctrl & 0xC0) << 8;
-      bank     = (slot.ctrl >> 2) & 0x03;
+    case 0xF6: // 64K RAM (M011): Bits 7..6 = Bank (0..3), 0x3F blendet Bank 2 auf C000..FFFF ein
+      bank = (slot.ctrl >> 6) & 0x03;
+      if (slot.ctrl == 0x7F || slot.ctrl == 0xBF || slot.ctrl == 0xFF) {
+        mod_base = 0x4000;
+      } else if (slot.ctrl == 0x3F) {
+        mod_base = 0xC000;
+        bank     = 2;
+      } else {
+        mod_base = (uint16_t)((slot.ctrl >> 4) & 0x03) << 14;
+      }
       break;
+
 
     case 0x77: // 64K segmented RAM (M032.1) -> Bit 7 = 4000h/8000h, Bits 3..2 = Bank (0..3)
       mod_base = (slot.ctrl & 0x80) ? 0x8000 : 0x4000;
@@ -1703,13 +1700,14 @@ inline bool resolveUserSlot(const KC85UserSlot& slot, uint16_t addr, uint32_t& p
       break;
   }
 
-  if (addr < mod_base || addr >= (uint32_t)mod_base + win_size) return false;
+  uint32_t base32 = (uint32_t)mod_base;
+  uint32_t end32  = base32 + win_size;
+  if ((uint32_t)addr < base32 || (uint32_t)addr >= end32) return false;
 
-  phys_offset = (bank * 0x4000UL) + (addr - mod_base);
+  phys_offset = (bank * 0x4000UL) + ((uint32_t)addr - base32);
   if (phys_offset >= slot.size) return false;
   return true;
 }
-
 
 void openKC85SlotManager() {
   kc_tone0.enable(false);
@@ -1723,10 +1721,10 @@ void openKC85SlotManager() {
   // 1. Rahmen & Hintergrund NUR EINMAL beim Öffnen zeichnen
   drawKC85MenuText(2, 3, "   KC 85/4 MODULSCHAECHTE           ", 6, 0);
   for (int i = 0; i < 20; i++) {
-    drawKC85MenuText(2, 4 + i, "                                    ", 7, 1);
+    drawKC85MenuText(2, 4 + i, "                                    ", 7, 5);
   }
-  drawKC85MenuText(2, 16, " 1: 16K  RAM (M022) | 6: 64K (M011)  ", 6, 1);
-  drawKC85MenuText(2, 18, " 2: 256K RAM (M032)                  ", 6, 1);
+  drawKC85MenuText(2, 16, " 1: 16K  RAM (M022) | 6: 64K (M011)", 6, 5);
+  drawKC85MenuText(2, 18, " 2: 256K RAM (M032)                ", 6, 5);
   drawKC85MenuText(2, 23, " DEL/ENTF: Modul auswerfen          ", 0, 10);
   drawKC85MenuText(2, 24, " HOCH/RUNTER | ESC/F4: ZURUECK      ", 0, 10);
 
@@ -1749,7 +1747,7 @@ void openKC85SlotManager() {
         char line[38];
         snprintf(line, sizeof(line), " %c SCHACHT %02X: %-20s ",
                  (i == sel ? '>' : ' '), user_slots[i].slot_addr, typ);
-        drawKC85MenuText(2, 6 + i * 2, line, (i == sel) ? 0 : 7, (i == sel) ? 7 : 1);
+        drawKC85MenuText(2, 6 + i * 2, line, (i == sel) ? 0 : 7, (i == sel) ? 7 : 5);
       }
     }
 
@@ -1772,7 +1770,7 @@ void openKC85SlotManager() {
         user_slots[sel].size    = 0x4000;
         user_slots[sel].ctrl    = 0x00;
         user_slots[sel].is_ram  = true;
-        memset(user_slots[sel].data, 0x00, 0x40000);
+        memset(user_slots[sel].data, 0xE5, 0x40000);
         showKC85OSD("16K RAM-MODUL (M022) EINGESTECKT");
         needs_redraw = true;
       } else if (vk == fabgl::VK_2 || vk == fabgl::VK_KP_2) {
@@ -1781,7 +1779,7 @@ void openKC85SlotManager() {
         user_slots[sel].size    = 0x40000;
         user_slots[sel].ctrl    = 0x00;
         user_slots[sel].is_ram  = true;
-        memset(user_slots[sel].data, 0x00, 0x40000);
+        memset(user_slots[sel].data, 0xE5, 0x40000);
         showKC85OSD("256K RAM-MODUL (M032) EINGESTECKT");
         needs_redraw = true;
       } else if (vk == fabgl::VK_6 || vk == fabgl::VK_KP_6) {
@@ -1790,7 +1788,7 @@ void openKC85SlotManager() {
         user_slots[sel].size    = 0x10000;
         user_slots[sel].ctrl    = 0x00;
         user_slots[sel].is_ram  = true;
-        memset(user_slots[sel].data, 0x00, 0x40000);
+        memset(user_slots[sel].data, 0xE5, 0x40000);
         showKC85OSD("64K RAM-MODUL (M011) EINGESTECKT");
         needs_redraw = true;
       } else if (vk == fabgl::VK_DELETE || vk == fabgl::VK_BACKSPACE) {
@@ -1820,6 +1818,7 @@ void KC85_reset() {
   z80pio_init(&pio);
   pio.port[Z80PIO_PORT_A].output = 0x05; // Synchron mit pio_a halten
   z80ctc_init(&ctc);
+  ctc2_irq_enabled = true;
   for (int vec = 0x0000; vec <= 0x0038; vec += 8) {
     *(kc_ram + vec) = 0xC9; // RET
   }
@@ -1838,18 +1837,15 @@ void setup() {
   // 1. PSRAM für KC-Speicher und ROMs reservieren (ps_calloc nullt bereits!)
   kc_ram     = (uint8_t*)ps_calloc(1, 65536);
   kc_irm     = (uint8_t*)ps_calloc(1, 65536);
-  //rom_caos_e = (uint8_t*)heap_caps_calloc(1, 0x2000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  //rom_caos_c = (uint8_t*)heap_caps_calloc(1, 0x1000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  //rom_basic  = (uint8_t*)heap_caps_calloc(1, 0x2000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  //rom_caos_e = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (E000 - FFFF)
-  //rom_caos_c = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (C000 - DFFF)
-  //rom_basic  = (uint8_t*)ps_calloc(1, 0x2000); // 8 KB (C000 - DFFF)
 
   // 64 KB pro Modul-Schacht im PSRAM für M011 / 64K-RAM / 256K):
   for (int i = 0; i < 4; i++) {
     user_slots[i].data = (uint8_t*)ps_calloc(1, 0x40000); // 256 KB pro Schacht
   }
-
+  kc_ram8 = (uint8_t*)ps_calloc(1, 0x10000);
+  if (kc_ram8) {
+    memset(kc_ram8, 0xE5, 0x10000);
+  }
   memset(kc_ram, 0, 65536);
   memset(kc_irm, 0, 65536); // Beseitigt die senkrechten Streifen im unbeschriebenen PSRAM!
 
@@ -1859,21 +1855,6 @@ void setup() {
     sd_ready = true;
   }
   system_ready = true;
-  
-  /*
-  sdSPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
-  if (SD.begin(SD_CS_PIN, sdSPI)) {
-    sd_ready = true;
-    //bool okE = loadROM("CAOS48E.ROM", rom_caos_e, 0x2000);
-    bool okE = loadROM("CAOS42E.ROM", rom_caos_e, 0x2000);
-
-    //bool okC = loadROM("CAOS48C.ROM", rom_caos_c, 0x2000);
-    bool okC = loadROM("CAOS42C.ROM", rom_caos_c, 0x1000);
-    bool okb = loadROM("BASIC.ROM",   rom_basic , 0x2000);
-    system_ready = (okE && okC);
-  }*/
-
-
 
   // 3. PS/2 Tastatur & VGA16 initialisieren
   PS2Controller.begin(PS2Preset::KeyboardPort0);
@@ -1888,32 +1869,24 @@ void setup() {
   // 2-Kanal-Tongenerator auf GPIO 25 starten
   SoundGenerator.attach(&kc_tone0);
   SoundGenerator.attach(&kc_tone1);
-  SoundGenerator.attach(&kc_pio_sound);
-  kc_pio_sound.enable(true);
-  kc_tone0.setVolume(45);
-  kc_tone1.setVolume(45);
+  kc_tone0.setVolume(70);
+  kc_tone1.setVolume(70);
   kc_tone0.enable(false);
   kc_tone1.enable(false);
   SoundGenerator.play(true);
 
   if (d004.begin(sd_ready)) {
-    bool okA = d004.mountDisk(0, "/KC85/WORK.IMG");
-    //bool okB = d004.mountDisk(1, "/KC85/WORK.IMG"); // optionales zweites Diskimage für B: - noch nicht funktionsfähig
-    //f (okA && okB) {
-    //  showKC85OSD("D004: A: + B: BEREIT");
-    //} else
-    if (okA) {
-      showKC85OSD("D004: A: BEREIT");
-    } else {
-      showKC85OSD("D004: KEINE DISK");
-    }
+    d004.mountDisk(0, "/KC85/WORK.IMG");
+    d004.enabled     = false;
+    d004.cpu_running = false;
+    d004.ctrl_byte   = 0x00;
+    d004.latch_f4    = 0x00;
+    showKC85OSD("D004: AUS (F7=EIN)");
   }
 
-  // 4. FabGL Z80 Callbacks setzen & starten
   KC85_reset();
 
 }
-
 
 
 
@@ -1922,10 +1895,10 @@ void loop() {
     delay(100);
     return;
   }
+
   static bool turbo_mode = false;
   auto kb = PS2Controller.keyboard();
-  static uint8_t last_held_key = 0;
-  static int     hold_frames   = 0;
+
   // 1. PS/2-Tastatur & Funktionstasten abfragen
   while (kb->virtualKeyAvailable()) {
     bool down;
@@ -1939,12 +1912,28 @@ void loop() {
 
     if (vk == fabgl::VK_F5) {
       turbo_mode = !turbo_mode;
-      showKC85OSD(turbo_mode ? "SPEED: TURBO (4,5 MHz)" : "SPEED: ORIGINAL (1,77 MHz)");
+      showKC85OSD(turbo_mode ? "SPEED: TURBO (4,0 MHz)" : "SPEED: ORIGINAL (1,77 MHz)");
       continue;
     }
 
-    if (vk == fabgl::VK_F6) {  //Vollständiger ESP32-Reset
+    if (vk == fabgl::VK_F6) {  // Vollständiger ESP32-Reset
       ESP.restart();
+      continue;
+    }
+
+    if (vk == fabgl::VK_F7) {
+      if (d004.enabled) {
+        d004.flushSector();
+        d004.enabled     = false;
+        d004.cpu_running = false;
+        d004.ctrl_byte   = 0x00;
+        d004.latch_f4    = 0x00;
+        showKC85OSD("D004: AUS ");
+      } else {
+        d004.enabled = (d004.rom_boot != nullptr);
+        d004.reset();
+        showKC85OSD(d004.enabled ? "D004: EIN" : "D004: AUS ");
+      }
       continue;
     }
 
@@ -1973,11 +1962,14 @@ void loop() {
         z80pio_init(&pio);
         pio.port[Z80PIO_PORT_A].output = 0x05;
         z80ctc_init(&ctc);
+        ctc2_irq_enabled = true;
         for (int vec = 0x0000; vec <= 0x0038; vec += 8) * (kc_ram + vec) = 0xC9;
-        *(kc_ram + 0x0028) = 0xC3; *(kc_ram + 0x0029) = 0x03; *(kc_ram + 0x002A) = 0xF0;
+        *(kc_ram + 0x0028) = 0xC3;
+        *(kc_ram + 0x0029) = 0x03;
+        *(kc_ram + 0x002A) = 0xF0;
       }
       c000_ram_mode = false;
-      c000_in_caos = false;
+      c000_in_caos  = false;
       pio_a = 0x05;
       io86  = 0x80;
       cpu.reset();
@@ -1990,7 +1982,7 @@ void loop() {
       continue;
     }
 
-    // 1. CAPS LOCK (links neben A) schaltet dauerhaft zwischen GROSS und klein um
+    // CAPS LOCK (links neben A) schaltet dauerhaft zwischen GROSS und klein um
     if (vk == fabgl::VK_CAPSLOCK) {
       kc_shift_lock = !kc_shift_lock;
       showKC85OSD(kc_shift_lock ? "CAPS LOCK: GROSS" : "CAPS LOCK: KLEIN");
@@ -1999,17 +1991,18 @@ void loop() {
 
     uint8_t kc_char = 0;
     if (vk == fabgl::VK_RETURN || vk == fabgl::VK_KP_ENTER) kc_char = 0x0D;
-    else if (vk == fabgl::VK_BACKSPACE) kc_char = 0x01;
-    else if (vk == fabgl::VK_LEFT)   kc_char = 0x08;
+    else if (vk == fabgl::VK_BACKSPACE) {
+      kc_char = ((pio_a & 0x01) && !d004.enabled) ? 0x01 : 0x7F; // Backspace für Standard und MicroDOS
+    }
     else if (vk == fabgl::VK_HOME)   kc_char = 0x10;
     else if (vk == fabgl::VK_DELETE) kc_char = 0x1F;
     else if (vk == fabgl::VK_INSERT) kc_char = 0x1A;
-    
     else if (vk == fabgl::VK_ESCAPE) {
       if (kb->isVKDown(fabgl::VK_LSHIFT) || kb->isVKDown(fabgl::VK_RSHIFT)) {
-        kc_char = 0x13;   //Taste STOP
+        kc_char = 0x13; // Taste STOP
+      } else {
+        kc_char = 0x03; // BRK
       }
-      else kc_char = 0x03;  //BRK
     }
     else if (vk == fabgl::VK_F1)     kc_char = 0xF1;
     else if (vk == fabgl::VK_F2)     kc_char = 0xF2;
@@ -2026,35 +2019,30 @@ void loop() {
 
     if (kc_char != 0) {
       pushKC85Key(kc_char);
-      if (kc_char == 0x20 || (kc_char >= 0x08 && kc_char <= 0x0B)) {
-        last_held_key = kc_char;
-        hold_frames   = 1;
-      }
     }
   }
 
-  // 2. Driftfreie 50-Hz-Taktung (1,75 MHz)
-  static uint32_t last_us = micros();
-  static int cycle_debt = 0;
+  // 2. Driftfreie 50-Hz-Taktung (1,77 MHz = 35.350 Zyklen pro 20-ms-Frame)
+  static uint32_t last_us    = micros();
+  static int      cycle_debt = 0;
+
+  static uint32_t dbg_ms         = 0;
+  static uint32_t dbg_frames     = 0;
+  static uint32_t dbg_real_irqs  = 0;
+  static uint32_t dbg_cpu_cycles = 0;
 
   uint32_t now_us = micros();
   if ((uint32_t)(now_us - last_us) >= 20000) {
     last_us += 20000;
     if ((uint32_t)(now_us - last_us) > 60000) last_us = now_us;
 
-    int target_cycles = turbo_mode ? 90000 : 36250;
-    int cycles = cycle_debt;
+    int target_cycles = turbo_mode ? 90000 : 35350;
+    int cycles        = cycle_debt;
 
-    uint32_t ctc2_period_cycles = (ctc2_period_us * 1773447ULL) / 1000000ULL;
-    if (ctc2_period_cycles < 200) ctc2_period_cycles = 200;
-    static uint32_t ctc2_cycle_acc = 0;
-
-    if (ctc2_reset_acc) {
-      ctc2_cycle_acc = 0;
-      ctc2_reset_acc = false;
-    }
-
-    // --- ECHTZEIT-TASTATUR MIT ORIGINALEM KC85-REPEAT-TIMING ---
+    // --- ECHTZEIT-TASTATUR + CAOS AUTOREPEAT-ZÄHLER (0xB7E0) ---
+    const uint16_t ix_base = (pio_a & 0x01) ? 0x01F0 : 0x0040; // CAOS: 01F0h, CP/ML: 0040h
+    const uint16_t key_st  = ix_base + 0x08;                   // 01F8h bzw. 0048h
+    const uint16_t key_ch  = ix_base + 0x0D;                   // 01FDh bzw. 004Dh
 
     uint8_t held_game_key = 0;
     if      (kb->isVKDown(fabgl::VK_LEFT))  held_game_key = 0x08;
@@ -2062,64 +2050,56 @@ void loop() {
     else if (kb->isVKDown(fabgl::VK_DOWN))  held_game_key = 0x0A;
     else if (kb->isVKDown(fabgl::VK_UP))    held_game_key = 0x0B;
     else if (kb->isVKDown(fabgl::VK_SPACE)) held_game_key = 0x20;
-    // Shift-Status direkt in 0x01F8 Bit 4 spiegeln
+
     if (kb->isVKDown(fabgl::VK_LSHIFT) || kb->isVKDown(fabgl::VK_RSHIFT)) {
-      kc_ram[0x01F8] |= 0x10;
+      kc_ram[key_st] |= 0x10;
     } else {
-      kc_ram[0x01F8] &= ~0x10;
+      kc_ram[key_st] &= ~0x10;
     }
 
+    static uint8_t prev_held_key = 0;
+    static uint8_t hold_ticks    = 0;
+
     if (kc_key_head != kc_key_tail) {
-      // 1. Normale Tipptasten aus dem Ringpuffer
-      kc_ram[0x01FD] = kc_key_buf[kc_key_tail];
-      kc_ram[0x01F8] |= 0x01;
+      kc_ram[key_ch] = kc_key_buf[kc_key_tail];
+      kc_ram[key_st] |= 0x01;
       kc_key_tail = (kc_key_tail + 1) & 0x0F;
+      prev_held_key = 0;
+      hold_ticks    = 0;
     } else if (held_game_key != 0) {
-      // 2. Gehaltene Spiel-/Cursortaste:
-      if (held_game_key != last_held_key) {
-        last_held_key = held_game_key;
-        hold_frames   = 1;
-        kc_ram[0x01FD] = held_game_key;
-        kc_ram[0x01F8] |= 0x01;
+      if (held_game_key != prev_held_key) {
+        prev_held_key = held_game_key;
+        hold_ticks    = 0;
       } else {
-        hold_frames++;
-        if (hold_frames >= 13 && (hold_frames % 2 == 0)) {
-          kc_ram[0x01FD] = held_game_key;
-          kc_ram[0x01F8] |= 0x01;
-        } else {
-          kc_ram[0x01FD] = 0;
-          kc_ram[0x01F8] &= ~0x01;
-        }
+        if (hold_ticks < 255) hold_ticks++;
+      }
+
+      uint8_t repeat_delay = (kc_irm && kc_irm[0x37E0] > 0) ? kc_irm[0x37E0] : 5;
+
+      if (hold_ticks == 0 || (hold_ticks >= repeat_delay)) {
+        kc_ram[key_ch] = held_game_key;
+        kc_ram[key_st] |= 0x01;
+      } else {
+        kc_ram[key_ch] = 0x00;
+        kc_ram[key_st] &= ~0x01;
       }
     } else {
-      // 3. Taste losgelassen -> sofort zurücksetzen
-      last_held_key = 0;
-      hold_frames   = 0;
-      if (kc_ram[0x01FD] == 0x08 || kc_ram[0x01FD] == 0x09 ||
-          kc_ram[0x01FD] == 0x0A || kc_ram[0x01FD] == 0x0B || kc_ram[0x01FD] == 0x20) {
-        kc_ram[0x01FD] = 0;
-        kc_ram[0x01F8] &= ~0x01;
-      }
+      prev_held_key = 0;
+      hold_ticks    = 0;
+      kc_ram[key_ch] = 0x00;
+      kc_ram[key_st] &= ~0x01;
     }
 
     while (cycles < target_cycles) {
-
-      if (sound_stop_us != 0 && (int32_t)(micros() - sound_stop_us) >= 0) {
-        sound_stop_us = 0;
-        kc_tone0.enable(false);
-        kc_tone1.enable(false);
-      }
-
       // Kassetten-Nachlade-Hook für mehrteilige Programme (RST 28H mit UP 0x04 = ISRO / 0x05 = MBIN)
       if (tape_buf && tape_pos < tape_size && cpu.getPC() == 0x0028) {
-        uint16_t sp      = cpu.readRegWord(Z80_SP);
-        uint16_t ret_pc  = *(kc_ram + sp) | (*(kc_ram + sp + 1) << 8);
-        uint8_t  up_num  = readByte(nullptr, ret_pc);
+        uint16_t sp     = cpu.readRegWord(Z80_SP);
+        uint16_t ret_pc = *(kc_ram + sp) | (*(kc_ram + sp + 1) << 8);
+        uint8_t  up_num = readByte(nullptr, ret_pc);
 
         if (up_num == 0x04 || up_num == 0x05) {
           uint8_t blk[128];
           bool is_last = false;
-          // Zieladresse im CAOS-Kassettenpuffer (0x01F2/0x01F3 = IX+2/3)
           uint16_t dest = *(kc_ram + 0x01F2) | (*(kc_ram + 0x01F3) << 8);
           if (dest >= 0x0100 && dest <= 0xBF80 && readNextTapeBlock(blk, is_last)) {
             for (int b = 0; b < 128; b++) {
@@ -2129,7 +2109,7 @@ void loop() {
             *(kc_ram + 0x01F2) = next_dest & 0xFF;
             *(kc_ram + 0x01F3) = (next_dest >> 8) & 0xFF;
             uint16_t af = cpu.readRegWord(Z80_AF);
-            cpu.writeRegWord(Z80_AF, af & ~0x0001); // Carry = 0 (OK)
+            cpu.writeRegWord(Z80_AF, af & ~0x0001);
 
             *(kc_ram + sp)     = (ret_pc + 1) & 0xFF;
             *(kc_ram + sp + 1) = ((ret_pc + 1) >> 8) & 0xFF;
@@ -2138,7 +2118,7 @@ void loop() {
         }
       }
 
-      // Automatischer Bankswitch für 0xC000-Programme & Autostart-ROMs (z. B. TYPESTAR)
+      // Automatischer Bankswitch für 0xC000-Programme & Autostart-ROMs
       bool has_c000_mod = c000_ram_mode;
       for (int i = 0; i < 4; i++) {
         if (user_slots[i].id_byte == 0x01 && (user_slots[i].ctrl & 0x01)) {
@@ -2150,47 +2130,58 @@ void loop() {
       if (has_c000_mod) {
         uint16_t pc = cpu.getPC();
         if (!c000_in_caos && (pc == 0x0028 || pc == 0xF003)) {
-          // Modul/Programm ruft CAOS auf -> Rücksprungadresse merken & CAOS-C einschalten!
           uint16_t sp = cpu.readRegWord(Z80_SP);
           uint16_t ret_pc = kc_ram[sp] | (kc_ram[sp + 1] << 8);
           c000_return_pc = (pc == 0x0028) ? (ret_pc + 1) : ret_pc;
           c000_in_caos = true;
         } else if (c000_in_caos && pc == c000_return_pc) {
-          // Rücksprung ins Programm/Modul -> Modul/RAM wieder einblenden!
           c000_in_caos = false;
         }
       }
 
-      //int step_c = cpu.step();
-      //cycles += step_c;
-      //d004.stepCycles((step_c * 8) >> 2); // D004 läuft mit 4 MHz parallel!
       static int d004_batch = 0;
 
       int step_c = cpu.step();
-      cycles += step_c;
+      cycles         += step_c;
+      dbg_cpu_cycles += step_c;
+
       d004_batch += step_c;
       if (d004_batch >= 256 || cycles >= target_cycles) {
         d004.stepCycles((d004_batch * 9) >> 2);
         d004_batch = 0;
       }
-
     }
 
     cycle_debt = cycles - target_cycles;
 
+    // 1. Regulärer 50-Hz-System-Tick (BI) an CTC Kanal 2
+    if (cpu.getIFF1() && ctc2_irq_enabled) {
+      uint8_t vec = ctc.chn[2].int_vector ? ctc.chn[2].int_vector : 0xEC;
+      if ((pio_a & 0x01) && vec == 0xEC && !d004.enabled) {
+        if (ctc.chn[2].control & 0x40) {
+          if (ctc.chn[2].down_counter > 1) {
+            ctc.chn[2].down_counter--;
+          } else {
+            ctc.chn[2].down_counter = ctc.chn[2].constant;
+            cpu.IRQ(vec);
+            dbg_real_irqs++;
+          }
+        } else {
+          ctc.chn[2].down_counter = ctc.chn[2].constant;
+          cpu.IRQ(vec);
+          dbg_real_irqs++;
+        }
+      } else {
+        static uint8_t dos_irq_div = 0;
+        if (++dos_irq_div >= 10) {
+          dos_irq_div = 0;
+          cpu.IRQ(vec);
+          dbg_real_irqs++;
+        }
+      }
+    }
 
-    // 1. Regulärer 50-Hz-System-Tick (nur wenn CTC2-Interrupts aktiv sind)
-    bool ctc2_irq_en = ((ctc.chn[2].control & 0x80) != 0);
-    if (cpu.getIFF1() && ctc2_irq_en) {
-      cpu.IRQ(ctc.chn[2].int_vector ? ctc.chn[2].int_vector : 0xEC);
-    }
-    bool shift_held = kb->isVKDown(fabgl::VK_LSHIFT) || kb->isVKDown(fabgl::VK_RSHIFT);
-    if (shift_held) {
-      *(kc_ram + 0x01F8) |= 0x10;
-    } else {
-      *(kc_ram + 0x01F8) &= ~0x10;
-    }
-    // Tondauer herunterzählen (50 Ticks = 1 Sekunde) und nach Ablauf abschalten
+    // Tondauer herunterzählen und nach Ablauf abschalten
     if (sound_ticks_left > 0) {
       sound_ticks_left--;
       if (sound_ticks_left == 0 && !sound_infinite) {
@@ -2198,27 +2189,32 @@ void loop() {
         kc_tone1.enable(false);
       }
     }
+
     renderKC85Screen();
-
-    // fps anzeigen---------------------------------
-/*    static uint32_t dbg_ms = 0;
-    static uint32_t dbg_frames = 0;
-    static uint32_t dbg_kc_irq = 0;
-    dbg_frames++;
-    if (cpu.getIFF1() && ctc2_irq_en) dbg_kc_irq++;
-
+/*
+    // --- Debug: FPS, echte IRQs & CPU-Takt (alle 1000 ms) ---
     uint32_t now_ms = millis();
-    if (now_ms - dbg_ms >= 1000) {
-      Serial.printf("fps=%lu kc_irq=%lu io84=%02X\n",
-                    (unsigned long)dbg_frames,
-                    (unsigned long)dbg_kc_irq,
-                    io84);
-      dbg_frames = 0;
-      dbg_kc_irq = 0;
+    if (dbg_ms == 0) {
       dbg_ms = now_ms;
+    }
+
+    dbg_frames++;
+
+    if ((uint32_t)(now_ms - dbg_ms) >= 1000) {
+      uint32_t elapsed = now_ms - dbg_ms;
+      float fps = (dbg_frames * 1000.0f) / elapsed;
+      float mhz = (dbg_cpu_cycles / 1000.0f) / elapsed;
+      Serial.printf("FPS: %.1f | CPU: %.2f MHz | IRQs/s: %lu | PIO_A: %02X | IO84: %02X | D004: %s\n",
+                    fps,
+                    mhz,
+                    (unsigned long)dbg_real_irqs,
+                    pio_a,
+                    io84,
+                    d004.cpu_running ? "RUN" : "OFF");
+      dbg_frames     = 0;
+      dbg_real_irqs  = 0;
+      dbg_cpu_cycles = 0;
+      dbg_ms         = now_ms;
     }*/
-    // fps anzeigen---------------------------------
-
-
   }
 }

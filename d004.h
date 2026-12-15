@@ -35,14 +35,14 @@ class KC85D004 {
 
 
     int selected_drive = -1; // -1 = keins, Diskettenlaufwerke 0 = A:, 1 = B:
-    File     disk_file[4];
+    File     disk_file[2];
 
-    bool     disk_inserted[4] = { false, false, false, false };
-    int      cur_track[4]     = { 0, 0, 0, 0 };
-    int      cur_side[4]      = { 0, 0, 0, 0 };
-    int      cur_sector[4]    = { 1, 1, 1, 1 };
-    int      sec_size_code[4] = { 3, 3, 3, 3 };   // 3 = 1024 Bytes (Standard 800 KB), 1 = 256 Bytes
-    int      secs_per_trk[4]  = { 5, 5, 5, 5 };   // 5 Sektoren/Spur (800 KB) oder 16 (320 KB)
+    bool     disk_inserted[2] = { false, false };
+    int      cur_track[2]     = { 0, 0};
+    int      cur_side[2]      = { 0, 0};
+    int      cur_sector[2]    = { 1, 1};
+    int      sec_size_code[2] = { 3, 3};   // 3 = 1024 Bytes (Standard 800 KB), 1 = 256 Bytes
+    int      secs_per_trk[2]  = { 5, 5};   // 5 Sektoren/Spur (800 KB) oder 16 (320 KB)
     uint8_t  sec_buf[1024];
     int      sec_pos          = 0;
     int      sec_len          = 1024;
@@ -50,20 +50,23 @@ class KC85D004 {
     int      active_drive     = 0;
     int      active_side      = 0;
 
+    int active_track  = 0; // NEU
+    int active_sector = 1; // NEU
+
     uint8_t  select_latch     = 0x00; // Port 0xF6 (Drive Select / Motor / Side)
     bool     fdc_irq          = false;
     uint32_t idx_counter      = 0;
 
-    String   disk_path[4];
-    uint32_t disk_size[4]        = { 0, 0, 0, 0 };
-    uint32_t disk_base_offset[4] = { 0, 0, 0, 0 };
+    String   disk_path[2];
+    uint32_t disk_size[2]        = { 0, 0 };
+    uint32_t disk_base_offset[2] = { 0, 0 };
 
     // --- FDC Callbacks ---
     static int cbSeekTrack(int drive, int track, void* ud) {
       KC85D004* self = (KC85D004*)ud;
-      /*if (self->selected_drive >= 0 && self->selected_drive <= 1) {
+      if (self->selected_drive >= 0 && self->selected_drive <= 1) {
         drive = self->selected_drive;
-        }*/
+      }
       if (drive < 0 || drive > 1 || !self->disk_inserted[drive]) {
         return UPD765_RESULT_NOT_READY;
       }
@@ -77,23 +80,25 @@ class KC85D004 {
 
     static int cbSeekSector(int drive, int side, upd765_sectorinfo_t* info, void* ud) {
       KC85D004* self = (KC85D004*)ud;
-
-      if (drive < 0 || drive > 1 || !self->disk_inserted[drive] || !self->disk_file[drive]) {
+      if (drive < 0 || drive > 3 || !self->disk_inserted[drive] || !self->disk_file[drive]) {
         return UPD765_RESULT_NOT_READY;
       }
+      self->flushSector(); // Erst alten Puffer mit alten Koordinaten schreiben!
       self->fdc_irq = false;
-      self->flushSector();
-      self->active_drive = drive;
-      self->active_side  = side & 1;
+
+      self->active_drive  = drive;
+      self->active_side   = side & 1;
+      self->active_track  = info->c;
+      self->active_sector = info->r;
       self->cur_side[drive] = side & 1;
 
       int sec_bytes = 128 << (info->n & 0x07);
       if (sec_bytes > 1024) sec_bytes = 1024;
-      int spt = (sec_bytes == 256) ? 16 : 5;
+      int spt = (sec_bytes == 256) ? 16 : ((sec_bytes == 512) ? 9 : 5);
       self->sec_size_code[drive] = info->n;
       self->secs_per_trk[drive]  = spt;
 
-      int r = info->r; // 1-basiert (1..5 bzw. 1..16)
+      int r = info->r;
       if (r < 1 || r > spt) return UPD765_RESULT_NOT_FOUND;
 
       uint32_t lba    = ((uint32_t)(info->c * 2 + (side & 1)) * (uint32_t)spt) + (uint32_t)(r - 1);
@@ -113,10 +118,11 @@ class KC85D004 {
     }
 
     static int cbRead(int drive, int side, void* ud, uint8_t* out_data) {
+
       KC85D004* self = (KC85D004*)ud;
-      /*if (self->selected_drive >= 0 && self->selected_drive <= 1) {
+      if (self->selected_drive >= 0 && self->selected_drive <= 1) {
         drive = self->selected_drive;
-        }*/
+      }
       if (drive < 0 || drive > 1 || !self->disk_inserted[drive]) return UPD765_RESULT_NOT_READY;
 
       if (self->sec_pos >= self->sec_len) {
@@ -159,23 +165,26 @@ class KC85D004 {
 
     static int cbWrite(int drive, int side, void* ud, uint8_t data) {
       KC85D004* self = (KC85D004*)ud;
-      /*if (self->selected_drive >= 0 && self->selected_drive <= 1) {
-        drive = self->selected_drive;
-        }*/
-      if (drive < 0 || drive > 1 || !self->disk_inserted[drive]) return UPD765_RESULT_NOT_READY;
+      if (drive < 0 || drive > 3 || !self->disk_inserted[drive]) return UPD765_RESULT_NOT_READY;
 
       if (self->sec_pos >= self->sec_len) {
+        self->flushSector();
         self->fdc.sector_info.r++;
         if (self->fdc.sector_info.r > self->fdc.fifo[6]) {
-          self->fdc.sector_info.r = 1;
-          if ((self->fdc.sector_info.h & 1) == 0) {
-            self->fdc.sector_info.h = 1;
-            self->fdc.st[0] |= 0x04;
+          if (self->fdc.fifo[0] & 0x80) {
+            self->fdc.sector_info.r = 1;
+            if ((self->fdc.sector_info.h & 1) == 0) {
+              self->fdc.sector_info.h = 1;
+              self->fdc.st[0] |= 0x04;
+            } else {
+              self->fdc.sector_info.h = 0;
+              self->fdc.sector_info.c++;
+              self->cur_track[drive] = self->fdc.sector_info.c;
+              self->fdc.st[0] &= ~0x04;
+            }
           } else {
-            self->fdc.sector_info.h = 0;
-            self->fdc.sector_info.c++;
-            self->cur_track[drive] = self->fdc.sector_info.c;
-            self->fdc.st[0] &= ~0x04;
+            self->fdc_irq = true;
+            return UPD765_RESULT_END_OF_SECTOR;
           }
         }
         int next_side = self->fdc.sector_info.h & 1;
@@ -188,14 +197,21 @@ class KC85D004 {
 
       self->sec_buf[self->sec_pos++] = data;
       self->sec_dirty = true;
+
+      bool mt_more = ((self->fdc.fifo[0] & 0x80) != 0) && ((self->fdc.sector_info.h & 1) == 0);
+      if (self->sec_pos >= self->sec_len && self->fdc.sector_info.r >= self->fdc.fifo[6] && !mt_more) {
+        self->flushSector();
+        self->fdc_irq = true;
+        upd765_tc(&self->fdc);
+      }
       return UPD765_RESULT_SUCCESS;
     }
 
     static int cbTrackInfo(int drive, int side, void* ud, upd765_sectorinfo_t* out_info) {
       KC85D004* self = (KC85D004*)ud;
-      /*if (self->selected_drive >= 0 && self->selected_drive <= 1) {
+      if (self->selected_drive >= 0 && self->selected_drive <= 1) {
         drive = self->selected_drive;
-        }*/
+      }
       if (drive < 0 || drive > 1 || !self->disk_inserted[drive]) return UPD765_RESULT_NOT_READY;
       out_info->physical_track = self->cur_track[drive];
       out_info->c   = self->cur_track[drive];
@@ -209,9 +225,9 @@ class KC85D004 {
 
     static void cbDriveInfo(int drive, void* ud, upd765_driveinfo_t* out_info) {
       KC85D004* self = (KC85D004*)ud;
-      /*if (self->selected_drive >= 0 && self->selected_drive <= 1) {
+      if (self->selected_drive >= 0 && self->selected_drive <= 1) {
         drive = self->selected_drive;
-        }*/
+      }
       memset(out_info, 0, sizeof(upd765_driveinfo_t));
       if (drive >= 0 && drive <= 1 && self->disk_inserted[drive]) {
         out_info->physical_track = self->cur_track[drive];
@@ -219,9 +235,30 @@ class KC85D004 {
         out_info->head           = self->cur_side[drive];
         out_info->ready          = true;
       }
+
     }
 
+
     void flushSector() {
+      if (sec_dirty && active_drive >= 0 && active_drive <= 3 && disk_inserted[active_drive]) {
+        int spt = secs_per_trk[active_drive];
+        uint32_t lba = ((uint32_t)(active_track * 2 + active_side) * (uint32_t)spt)
+                       + (uint32_t)(active_sector - 1);
+        uint32_t offset = disk_base_offset[active_drive] + (lba * (uint32_t)sec_len);
+        if (offset + (uint32_t)sec_len <= disk_size[active_drive]) {
+          if (disk_file[active_drive]) disk_file[active_drive].close();
+          File wf = SD.open(disk_path[active_drive].c_str(), "r+");
+          if (wf) {
+            wf.seek(offset);
+            wf.write(sec_buf, sec_len);
+            wf.close();
+          }
+          disk_file[active_drive] = SD.open(disk_path[active_drive].c_str(), FILE_READ);
+        }
+        sec_dirty = false;
+      }
+    }
+    /*void flushSector() {
       if (sec_dirty && active_drive >= 0 && active_drive <= 3 && disk_inserted[active_drive]) {
         int spt = secs_per_trk[active_drive];
         uint32_t lba = ((uint32_t)(fdc.sector_info.c * 2 + active_side) * (uint32_t)spt) + (uint32_t)(fdc.sector_info.r - 1);
@@ -236,12 +273,15 @@ class KC85D004 {
         }
         sec_dirty = false;
       }
-    }
+      }*/
 
 
     // --- D004-Z80 Speicher- & I/O-Callbacks ---
     static int d004ReadByte(void* ctx, int addr) {
-      return ((KC85D004*)ctx)->ram[addr & 0xFFFF];
+      KC85D004* s = (KC85D004*)ctx;
+      uint16_t a = addr & 0xFFFF;
+
+      return s->ram[a];
     }
 
     static void d004WriteByte(void* ctx, int addr, int val) {
@@ -287,7 +327,7 @@ class KC85D004 {
       // 0xF4: Input-Gate (Bit 7=DRQ, Bit 6=INT, Bit 5=RDY, Bit 4=IDX)
       if (port == 0xF4) {
         uint8_t st = 0xDF;
-        int d = s->selected_drive;
+        int d = (s->selected_drive >= 0 && s->selected_drive <= 3) ? s->selected_drive : (s->fdc.fifo[1] & 0x03);
         if (d >= 0 && d <= 3 && s->disk_inserted[d]) {
           st |= 0x20;
           if (((++s->idx_counter) & 0x1F) == 0) st &= ~0x10;
@@ -331,8 +371,6 @@ class KC85D004 {
       uint8_t port = address & 0xFF;
       uint8_t val  = value & 0xFF;
 
-
-
       // 0xF1: FDC Command/Data
       if (port == 0xF0 || port == 0xF1) {
         uint64_t pins = UPD765_CS | UPD765_WR;
@@ -362,23 +400,9 @@ class KC85D004 {
         }
         return;
       }
-      /*
-            // 0xF6: Select-Latch (SE0..SE3, Side Select)
-            if (port == 0xF6 || port == 0xF7) {
-              s->flushSector();
-              s->select_latch = val;
-              //Serial.println(val,BIN);
-
-              if (val & 0x01)      s->selected_drive = 0; // Laufwerk A:
-              else if (val & 0x02) s->selected_drive = 1; // Laufwerk B:
-              else                 s->selected_drive = -1;
-              return;
-            }
-      */
 
       // 0xF8: TC-FDC (Terminal Count)
       if (port == 0xF8) {
-        //Serial.printf("FDC TC (0xF8) bei sec_pos=%d, PC=%04X\n", s->sec_pos, s->cpu.getPC());
         s->flushSector();
         upd765_tc(&s->fdc);
         s->fdc_irq = true;
@@ -398,6 +422,7 @@ class KC85D004 {
     }
 
     bool begin(bool sd_ok) {
+
       if (!ram) ram = (uint8_t*)ps_calloc(1, 0x10000);
       if (!ram) return false;
       koppel_ram = ram + 0xFC00;
@@ -423,7 +448,6 @@ class KC85D004 {
       latch_f4    = 0x00;
       cpu_running = false;
       fdc_irq     = false;
-      if (ram) memset(ram, 0, 0x10000);
       upd765_reset(&fdc);
       z80ctc_init(&ctc);
       cpu.reset();
@@ -482,7 +506,6 @@ class KC85D004 {
 
       if (port == 0xF4) return latch_f4;
 
-
       // Ports 0xF0..0xF3: 4x 256 Byte Koppel-RAM (C = Block 0..3, B = Offset 0..255)
       if (port >= 0xF0 && port <= 0xF3) {
         uint16_t offset = ((uint16_t)(port - 0xF0) << 8) | hi;
@@ -499,7 +522,6 @@ class KC85D004 {
 
       // Port 0xF4: Koppel-Steuerung (Bit 0=Run, Bit 1=Dauer-Reset, Bit 2=Reset, Bit 3=NMI)
       if (port == 0xF4) {
-        //Serial.printf("D004 KC->F4: val=0x%02X (ctrl=0x%02X)\n", val, ctrl_byte);
         uint8_t prev = latch_f4;
         latch_f4 = val;
 
@@ -512,7 +534,6 @@ class KC85D004 {
 
         // Bit 0 = 1 (und Dauer-Reset Bit 1 = 0): Prozessor freigeben!
         if ((val & 0x01) && (!cpu_running || !(prev & 0x01))) {
-          memset(ram, 0, 0xFC00);
           cpu.reset();
           cpu.setPC(0xFC00);
           cpu_running = true;
@@ -527,6 +548,9 @@ class KC85D004 {
 
         // Steigende Flanke an Bit 3: NMI-Impuls auslösen
         if (!(prev & 0x08) && (val & 0x08)) {
+          Serial.printf("NMI cmd=%02X drv=%02X trk=%02X sec=%02X [04..0F]: %02X %02X %02X %02X\n",
+                        koppel_ram[0], koppel_ram[1], koppel_ram[2], koppel_ram[3],
+                        koppel_ram[4], koppel_ram[5], koppel_ram[6], koppel_ram[7]);
           cpu.NMI();
         }
         return;
@@ -536,10 +560,6 @@ class KC85D004 {
       if (!(ctrl_byte & 0x04)) return;
       if (port >= 0xF0 && port <= 0xF3) {
         uint16_t offset = ((uint16_t)(port - 0xF0) << 8) | hi;
-        //if (offset == 0x0000 || offset == 0x00FF) {
-        //Serial.printf("D004 Koppel-WR: port=0x%02X off=0x%03X val=0x%02X (ctrl=0x%02X)\n",
-        //             port, offset, val, ctrl_byte);
-        //}
         koppel_ram[offset] = val;
         return;
       }
