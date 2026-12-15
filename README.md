@@ -2,6 +2,8 @@
 
 Emulator des DDR-Kleincomputers **KC85/4** (VEB Mikroelektronik „Wilhelm Pieck“ Mühlhausen) für ESP32-Boards mit PSRAM, VGA-Ausgang und PS/2-Tastatur auf Basis von FabGL. Neben dem Grundgerät mit CAOS 4.2 und HC-BASIC wird auch die Floppy-Disk-Basis **D004** inklusive zweiter Z80-CPU und SD-Karten-Diskimages unter **MicroDOS** emuliert.
 
+CAOS.jpg
+
 ## Features
 
 - **CPU & Speicher:** Z80-CPU (`fabgl::Z80`) mit 50-Hz-Taktung (ca. 1,77 MHz Originalgeschwindigkeit, per `F5` auf Turbo umschaltbar), 64 KB Arbeitsspeicher, 64 KB Bildspeicher (IRM in 4 Bänken à 16 KB) sowie CAOS-C, CAOS-E und BASIC-ROM im PSRAM.
