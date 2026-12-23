@@ -64,6 +64,7 @@ Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an:
 | Taste | Funktion |
 | --- | --- |
 | `F1` – `F3` | KC85-Funktionstasten |
+| `F8` | Screenshot-Funktion - erstellt einen Screenshot des aktuellen Bildschirms im BMP-Format |
 | `F9` | Hex-Monitor öffnen (`D`: KC85/D004 wechseln, `G`: Goto, `E`: Edit, `Bild-Auf`/`Ab`: Blättern) |
 | `F10` | **System- & Hardware-Menü** öffnen (siehe unten) |
 | `F11` / `Shift+F11` | Warmstart / Kaltstart (Hard-Reset) |
