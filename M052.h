@@ -6,7 +6,7 @@ class KC85M052 {
   public:
     bool   enabled       = false;
     bool   sd_ok         = false;
-    String cur_dir       = "/KC85/USB";
+    String cur_dir       = "/KC85";
     bool   hex_mode      = false;
     bool   short_cmd_set = false;
 
@@ -29,7 +29,7 @@ class KC85M052 {
     bool begin(bool sd_ready) {
       sd_ok         = sd_ready;
       enabled       = true;
-      cur_dir       = "/KC85/USB";
+      cur_dir       = "/KC85";
       hex_mode      = false;
       short_cmd_set = false;
       rx_head = rx_tail = 0;
@@ -41,10 +41,10 @@ class KC85M052 {
         rx_buf = (uint8_t*)ps_malloc(rx_buf_size);
         if (!rx_buf) rx_buf = (uint8_t*)malloc(4096);
       }
-
-      if (sd_ok && !SD.exists("/KC85/USB")) {
-        SD.mkdir("/KC85/USB");
-      }
+/*
+      if (sd_ok && !SD.exists("/KC85")) {
+        SD.mkdir("/KC85");
+      }*/
       pushStr("\r\nVer 03.68VDAPF On-Line:\r\nDevice Detected P2\r\nNo Upgrade\r\nD:\\>\r");
       return true;
     }
@@ -100,12 +100,12 @@ class KC85M052 {
           safe += c;
         }
       }
-
-      if (sd_ok && !SD.exists("/KC85/USB")) {
+      /*
+      if (sd_ok && !SD.exists("/KC85")) {
         SD.mkdir("/KC85/USB");
-      }
+      }*/
 
-      String base = safe.startsWith("/") ? ("/KC85/USB" + safe)
+      String base = safe.startsWith("/") ? ("/KC85" + safe)
                     : (cur_dir + "/" + safe);
       if (SD.exists(base.c_str())) return base;
 
@@ -274,13 +274,13 @@ class KC85M052 {
 
       } else if (cmd == "CD") {
         if (arg == "..") {
-          if (cur_dir != "/KC85/USB") {
+          if (cur_dir != "/KC85") {
             int sl = cur_dir.lastIndexOf('/');
-            cur_dir = (sl > 5) ? cur_dir.substring(0, sl) : "/KC85/USB";
+            cur_dir = (sl > 5) ? cur_dir.substring(0, sl) : "/KC85";
           }
           pushShortPrompt();
         } else if (arg == "/" || arg == "\\") {
-          cur_dir = "/KC85/USB";
+          cur_dir = "/KC85";
           pushShortPrompt();
         } else {
           String p = resolvePath(arg);

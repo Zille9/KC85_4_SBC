@@ -37,6 +37,8 @@ KC85GIDE gide;
 #include "M003.h"  //V24-Treiber
 #include "M052.h"
 KC85M052 m052;
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 
 // Peripherie-Instanzen 1x PIO & 1x CTC
 z80pio_t pio;
@@ -105,28 +107,40 @@ bool     c000_ram_mode  = false;
 bool     c000_in_caos   = false;
 uint16_t c000_return_pc = 0;
 static int irm_wait_cycles = 0;
-static uint8_t ctc_int_vec_base = 0xE8; // CAOS-Default: Kanal 2 -> 0xE8 + 4 = 0xEC
+uint8_t  ctc_vec_base       = 0xE8;
+bool     ctc0_irq_enabled   = false;
+bool     ctc1_irq_enabled   = false;
+bool     ctc3_irq_enabled   = false;
+bool     ctc3_is_counter    = false;
+uint32_t ctc0_period_cycles = 0;
+uint32_t ctc1_period_cycles = 0;
+uint32_t ctc3_period_cycles = 0;
+uint32_t ctc3_tc            = 256;
+uint32_t ctc3_counter       = 0;
+
 uint8_t* kc_ram8 = nullptr; // 4 x 16 KB Segmente für 0x8000..0xBFFF (io84 Bits 5..4)
 uint8_t ram8_ctrl = 0x00;
 static bool turbo_mode = false;
 
 struct KC85UserSlot {
-  uint8_t  slot_addr;  // 0x10, 0x14, 0x18, 0x1C
-  uint8_t* data;       // 64 KB Puffer im PSRAM (reicht für 8K/16K ROM sowie 16K/64K RAM)
-  uint32_t size;       // 0x2000 (8K), 0x4000 (16K) oder 0x10000 (64K)
-  uint8_t  id_byte;    // 0xFB=8K ROM, 0xF8=16K ROM, 0xF4=16K RAM, 0xF6=64K RAM, 0xFF=leer
-  uint8_t  ctrl;       // Bit 0=aktiv, Bit 1=Write-Enable, Bits 2..3=Bank (64K), Bits 5..7=Basisadresse
-  bool     is_ram;     // beschreibbar?
+  uint8_t  slot_addr;
+  uint8_t* data;
+  uint32_t size;
+  uint8_t  id_byte;
+  uint8_t  ctrl;
+  bool     is_ram;
 };
 
 KC85UserSlot user_slots[6] = {
-  { 0x08, nullptr, 0, 0xFF, 0x00 }, // Basisgerät D001 rechter Schacht (leer -> internes BASIC-ROM)
-  { 0x0C, nullptr, 0, 0xFF, 0x00 }, // Basisgerät D001 linker Schacht  (leer -> internes 64K RAM8)
-  { 0x10, nullptr, 0, 0xFF, 0x00 }, // Aufsatz D002 Schacht 1
-  { 0x14, nullptr, 0, 0xFF, 0x00 }, // Aufsatz D002 Schacht 2
-  { 0x18, nullptr, 0, 0xFF, 0x00 }, // Aufsatz D002 Schacht 3
-  { 0x1C, nullptr, 0, 0xFF, 0x00 }  // Aufsatz D002 Schacht 4
+  { 0x08, nullptr, 0, 0xFF, 0x00, false }, // Basisgerät D001 rechter Schacht
+  { 0x0C, nullptr, 0, 0xFF, 0x00, false }, // Basisgerät D001 linker Schacht
+  { 0x10, nullptr, 0, 0xFF, 0x00, false }, // Aufsatz D002 Schacht 1
+  { 0x14, nullptr, 0, 0xFF, 0x00, false }, // Aufsatz D002 Schacht 2
+  { 0x18, nullptr, 0, 0xFF, 0x00, false }, // Aufsatz D002 Schacht 3
+  { 0x1C, nullptr, 0, 0xFF, 0x00, false }  // Aufsatz D002 Schacht 4
 };
+
+String user_slot_paths[6]; // Dateipfade für ROM-Module (für CONFIG.INI)
 
 // CHIPS Bus-Pin-Definitionen für z80pio.h und z80ctc.h
 #ifndef Z80_IORQ
@@ -207,6 +221,105 @@ static bool kc_shift_lock = true; // true = Großbuchstaben (ideal für CAOS/BAS
 
 
 uint32_t px8_mask[256];
+
+
+String saveKC85Screenshot() {
+  if (!sd_ready) return "KEINE SD-KARTE!";
+
+  // Freien Dateinamen /KC85/SNAP000.BMP .. SNAP999.BMP suchen
+  char path[32];
+  bool found = false;
+  for (int n = 0; n < 1000; n++) {
+    snprintf(path, sizeof(path), "/KC85/SNAP%03d.BMP", n);
+    if (!SD.exists(path)) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return "SNAP-LIMIT (999)!";
+
+  File f = SD.open(path, FILE_WRITE);
+  if (!f) return "BMP SCHREIBFEHLER!";
+
+  // 4-Bit BMP Header (320 x 256, 16 Farben = 54 + 64 + 40960 = 41.078 Bytes)
+  const uint32_t hdr_size  = 14 + 40 + 64;
+  const uint32_t img_size  = 160UL * 256UL; // 320 Pixel / 2 = 160 Bytes pro Zeile
+  const uint32_t file_size = hdr_size + img_size;
+
+  uint8_t bmp_hdr[54] = { 0 };
+  bmp_hdr[0] = 'B';
+  bmp_hdr[1] = 'M';
+  bmp_hdr[2] = file_size & 0xFF;
+  bmp_hdr[3] = (file_size >> 8) & 0xFF;
+  bmp_hdr[4] = (file_size >> 16) & 0xFF;
+  bmp_hdr[5] = (file_size >> 24) & 0xFF;
+  bmp_hdr[10] = hdr_size & 0xFF;
+  bmp_hdr[14] = 40;               // BITMAPINFOHEADER Größe
+  bmp_hdr[18] = 320 & 0xFF;       // Breite = 320
+  bmp_hdr[19] = (320 >> 8) & 0xFF;
+  bmp_hdr[22] = 256 & 0xFF;       // Höhe = 256 (positiv = Bottom-Up BMP)
+  bmp_hdr[23] = (256 >> 8) & 0xFF;
+  bmp_hdr[26] = 1;                // Planes = 1
+  bmp_hdr[28] = 4;                // 4 Bit pro Pixel (16 Farben)
+  bmp_hdr[34] = img_size & 0xFF;
+  bmp_hdr[35] = (img_size >> 8) & 0xFF;
+  f.write(bmp_hdr, 54);
+
+  // 16-Farben-Palette (BGR0) direkt aus kc_fg_palette übernehmen
+  for (int i = 0; i < 16; i++) {
+    uint8_t pal[4] = {
+      kc_fg_palette[i].B,
+      kc_fg_palette[i].G,
+      kc_fg_palette[i].R,
+      0x00
+    };
+    f.write(pal, 4);
+  }
+
+  // Aktuellen Bildspeicher (kc_irm) auslesen (BMP speichert von unten y=255 nach oben y=0)
+  uint32_t frame_base = (io84 & 0x01) ? 0x8000 : 0x0000;
+  uint8_t* pixel_ram  = kc_irm + frame_base;
+  uint8_t* color_ram  = kc_irm + frame_base + 0x4000;
+  bool     hires_mode = ((io84 & 0x08) == 0);
+  const uint8_t hires_vga[4] = { 0, 2, 5, 7 };
+
+  uint8_t row_buf[160];
+  for (int y = 255; y >= 0; y--) {
+    for (int col = 0; col < 40; col++) {
+      uint16_t addr   = (col << 8) | y;
+      uint8_t  pixels = pixel_ram[addr];
+      uint8_t  color  = color_ram[addr];
+      int dst = col * 4;
+
+      if (hires_mode) {
+        row_buf[dst + 0] = (hires_vga[((pixels >> 7) & 1) | ((color >> 6) & 2)] << 4)
+
+                           |  hires_vga[((pixels >> 6) & 1) | ((color >> 5) & 2)];
+        row_buf[dst + 1] = (hires_vga[((pixels >> 5) & 1) | ((color >> 4) & 2)] << 4)
+
+                           |  hires_vga[((pixels >> 4) & 1) | ((color >> 3) & 2)];
+        row_buf[dst + 2] = (hires_vga[((pixels >> 3) & 1) | ((color >> 2) & 2)] << 4)
+
+                           |  hires_vga[((pixels >> 2) & 1) | ((color >> 1) & 2)];
+        row_buf[dst + 3] = (hires_vga[((pixels >> 1) & 1) | ((color >> 0) & 2)] << 4)
+
+                           |  hires_vga[((pixels >> 0) & 1) | ((color << 1) & 2)];
+      } else {
+        uint8_t fg = kc_fg_to_vga16[(color >> 3) & 0x0F];
+        uint8_t bg = kc_bg_to_vga16[color & 0x07];
+        for (int p = 0; p < 4; p++) {
+          uint8_t c_left  = (pixels & (0x80 >> (p * 2)))     ? fg : bg;
+          uint8_t c_right = (pixels & (0x80 >> (p * 2 + 1))) ? fg : bg;
+          row_buf[dst + p] = (c_left << 4) | c_right;
+        }
+      }
+    }
+    f.write(row_buf, 160);
+  }
+
+  f.close();
+  return String(path + 6); // z. B. "SNAP000.BMP"
+}
 
 
 void v24PollSerial() {
@@ -566,15 +679,15 @@ uint8_t pio_io(bool is_write, uint8_t port, uint8_t data) {
   return Z80_GET_DATA(pins);
 }
 
-
-uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
+/*
+  uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
   static bool     expect_tc[4]   = { false, false, false, false };
   static uint16_t prescaler[4]   = { 16, 16, 16, 16 };
   static bool     ch2_tone_timer = false;
   static bool     ch2_is_counter = false;
 
-  //Serial.printf("CTC_IO: wr=%d port=%d data=%d", is_write, port, data);
-  //Serial.println();
+  Serial.printf("CTC_IO: wr=%d port=%d data=%d", is_write, port, data);
+  Serial.println();
 
   uint64_t pins = Z80CTC_CE | Z80_IORQ;
   if (port & 0x01) pins |= Z80CTC_CS0;
@@ -669,6 +782,144 @@ uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
           last_freq1 = 0;
         }
       }
+    }
+  } else {
+    pins |= Z80_RD;
+  }
+  pins = z80ctc_tick(&ctc, pins);
+  return Z80_GET_DATA(pins);
+  }*/
+
+
+uint8_t ctc_io(bool is_write, uint8_t port, uint8_t data) {
+  static bool     expect_tc[4]   = { false, false, false, false };
+  static uint16_t prescaler[4]   = { 16, 16, 16, 16 };
+  static bool     ch2_tone_timer = false;
+  static bool     ch2_is_counter = false;
+
+  uint64_t pins = Z80CTC_CE | Z80_IORQ;
+  if (port & 0x01) pins |= Z80CTC_CS0;
+  if (port & 0x02) pins |= Z80CTC_CS1;
+
+
+
+  if (is_write) {
+    pins |= Z80_WR;
+    Z80_SET_DATA(pins, data);
+
+    uint8_t ch = port & 0x03;
+    /*
+        static int ctc_dbg = 0;
+        if (ctc_dbg < 80) {
+          ctc_dbg++;
+          Serial.printf("#%02d CH%d=%02X (PC=%04X P88=%02X)\n", ctc_dbg, ch, data, cpu.getPC(), pio_a);
+        }*/
+
+    if (expect_tc[ch]) {
+      expect_tc[ch] = false;
+      uint32_t tc = (data == 0) ? 256UL : (uint32_t)data; // Z80-CTC: 0 bedeutet Teiler 256!
+
+      if (ch == 2 && ch2_tone_timer) {
+        ch2_tone_timer = false;
+        if (ch2_is_counter) {
+          if (data == 0) {
+            sound_infinite   = true;
+            sound_ticks_left = 0;
+          } else {
+            sound_infinite   = false;
+            sound_ticks_left = data;
+          }
+        } else {
+          sound_infinite   = false;
+          sound_ticks_left = 1;
+        }
+      } else if (ch == 3) {
+        ctc3_tc            = tc;
+        ctc3_counter       = tc;
+        ctc3_period_cycles = (uint32_t)prescaler[3] * tc;
+      } else if (ch == 0 || ch == 1) {
+        uint32_t base_clk = (prescaler[ch] == 1) ? 875000UL : 1750000UL;
+        uint32_t freq     = base_clk / (2UL * prescaler[ch] * tc);
+
+        if (ch == 0) {
+          ctc0_period_cycles = (uint32_t)prescaler[0] * tc;
+          if (sound_enabled && freq >= 15 && freq <= 18000) {
+            if (freq != last_freq0) {
+              kc_tone0.setFrequency(freq);
+              last_freq0 = freq;
+            }
+            kc_tone0.enable(true);
+            tone0_min_until = millis() + 100; // Multiplex-Note mindestens 55 ms hörbar halten!
+          } else if (millis() >= tone0_min_until) {
+            kc_tone0.enable(false);
+            last_freq0 = 0;
+          }
+        } else {
+          ctc1_period_cycles = (uint32_t)prescaler[1] * tc;
+          if (sound_enabled && freq >= 15 && freq <= 18000) {
+            if (freq != last_freq1) {
+              kc_tone1.setFrequency(freq);
+              last_freq1 = freq;
+            }
+            kc_tone1.enable(true);
+            tone1_min_until = millis() + 55;
+          } else if (millis() >= tone1_min_until) {
+            kc_tone1.enable(false);
+            last_freq1 = 0;
+          }
+        }
+      }
+    } else if (data & 0x01) {
+      // Bit 0 == 1 -> Kanal-Steuerwort
+      if (data & 0x40) {
+        prescaler[ch] = 1;
+      } else {
+        prescaler[ch] = (data & 0x20) ? 256 : 16;
+      }
+      expect_tc[ch] = ((data & 0x04) != 0);
+
+      if (ch == 0) ctc0_irq_enabled = ((data & 0x80) != 0);
+      if (ch == 1) ctc1_irq_enabled = ((data & 0x80) != 0);
+
+      if (ch == 2) {
+        ctc2_irq_enabled = ((data & 0x80) != 0);
+        ch2_is_counter   = ((data & 0x40) != 0);
+        ch2_tone_timer   = ((data & 0x04) != 0);
+        if (data == 0x03 || ((data & 0x02) && !(data & 0x04))) {
+          sound_ticks_left = 0;
+          sound_infinite   = false;
+          kc_tone0.enable(false);
+          kc_tone1.enable(false);
+          last_freq0 = 0;
+          last_freq1 = 0;
+        }
+      }
+      if (ch == 3) {
+        ctc3_irq_enabled = ((data & 0x80) != 0);
+        ctc3_is_counter  = ((data & 0x40) != 0);
+        if (data & 0x02) ctc3_irq_enabled = false;
+      }
+
+      if ((data & 0x02) && !(data & 0x04)) {
+        uint32_t now = millis();
+        if (ch == 0) {
+          if (!(data & 0x80)) ctc0_irq_enabled = false;
+          if (now >= tone0_min_until) {
+            kc_tone0.enable(false);
+            last_freq0 = 0;
+          }
+        }
+        if (ch == 1) {
+          if (!(data & 0x80)) ctc1_irq_enabled = false;
+          if (now >= tone1_min_until) {
+            kc_tone1.enable(false);
+            last_freq1 = 0;
+          }
+        }
+      }
+    } else {
+      // Bit 0 == 0 -> Interrupt-Vektor-Basisbyte für alle 4 CTC-Kanäle!
+      ctc_vec_base = data & 0xF8;
     }
   } else {
     pins |= Z80_RD;
@@ -977,6 +1228,13 @@ int readIO(void* context, int address) {
 void writeIO(void* context, int address, int value) {
   uint8_t port = address & 0xFF;
   uint8_t val  = value & 0xFF;
+/*
+  static uint32_t dbg2_t = 0;
+  if (millis() - dbg2_t > 500 && (port == 0x88 || (port >= 0x8C && port <= 0x8F))) {
+    dbg2_t = millis();
+    Serial.printf("LATE IO port=%02X val=%02X (PC=%04X vec=%02X)\n", port, val, cpu.getPC(), ctc_vec_base);
+  }*/
+
 
   // 1. D004-Koppel-RAM & Steuerung (Ports 0xF0..0xF4)
   if (port >= 0xF0 && port <= 0xF4 && d004.enabled) {
@@ -1849,13 +2107,23 @@ bool saveKC85Config() {
     f.printf("DISKA=%s\n", d004.disk_path[0].c_str());
   }
 
-  // RAM-Module in allen 6 Schächten (08..1C) sichern
+  String  slot_rom[6];
+  uint8_t slot_ctrl[6] = { 0 };
+
+  // Alle 6 Schächte (08..1C) komplett sichern (RAM + ROM + Steuerbyte)
   for (int i = 0; i < 6; i++) {
-    if (user_slots[i].is_ram) {
-      f.printf("SLOT%d_ID=%02X\n", i, user_slots[i].id_byte);
+    if (user_slots[i].id_byte != 0xFF) {
+      f.printf("SLOT%d_CTRL=%02X\n", i, user_slots[i].ctrl);
+      if (user_slots[i].id_byte != 0xEE && user_slots[i].id_byte != 0xFD) {
+        f.printf("SLOT%d_ID=%02X\n", i, user_slots[i].id_byte);
+        if (!user_slots[i].is_ram && user_slot_paths[i].length() > 0) {
+          f.printf("SLOT%d_ROM=%s\n", i, user_slot_paths[i].c_str());
+        }
+      }
     }
   }
   f.close();
+
   return true;
 }
 
@@ -1873,6 +2141,8 @@ void loadKC85Config() {
   bool want_printer = false;
   bool want_m052    = false;
   String disk_a     = "";
+  String  slot_rom[6];
+  uint8_t slot_ctrl[6] = { 0 };
 
   while (f.available()) {
     String line = f.readStringUntil('\n');
@@ -1905,6 +2175,12 @@ void loadKC85Config() {
         user_slots[s].is_ram  = true;
         memset(user_slots[s].data, 0xE5, 0x40000);
       }
+    } else if (key.startsWith("SLOT") && key.endsWith("_ROM")) {
+      int s = key.substring(4, 5).toInt();
+      if (s >= 0 && s < 6) slot_rom[s] = val;
+    } else if (key.startsWith("SLOT") && key.endsWith("_CTRL")) {
+      int s = key.substring(4, 5).toInt();
+      if (s >= 0 && s < 6) slot_ctrl[s] = (uint8_t)strtol(val.c_str(), nullptr, 16);
     }
   }
   f.close();
@@ -1948,8 +2224,20 @@ void loadKC85Config() {
       if (kc_ram) memcpy(kc_ram + 0xBA00, m003_v24_driver, sizeof(m003_v24_driver));
     }
   }
+  // Gespeicherte ROM-Module laden & alle Modul-Steuerbytes (SWITCH) aktivieren
+  for (int i = 0; i < 6; i++) {
+    if (slot_rom[i].length() > 0 && SD.exists(slot_rom[i].c_str())) {
+      insertROMModule(slot_rom[i].c_str(), i, false);
+    }
+    if (user_slots[i].id_byte != 0xFF && slot_ctrl[i] != 0x00) {
+      user_slots[i].ctrl = slot_ctrl[i];
+      if (kc_irm) kc_irm[0x3800 + user_slots[i].slot_addr] = slot_ctrl[i];
+      if (user_slots[i].is_ram && (slot_ctrl[i] & 0x01) && ((slot_ctrl[i] & 0xC0) == 0xC0 || slot_ctrl[i] == 0x3F)) {
+        c000_ram_mode = true;
+      }
+    }
+  }
 }
-
 
 void openKC85SystemMenu() {
   kc_tone0.enable(false);
@@ -2048,9 +2336,9 @@ void openKC85SystemMenu() {
               }
             }
             if (uslot) snprintf(usb_txt, sizeof(usb_txt), "EIN (S:%02X)", uslot);
-            else       snprintf(usb_txt, sizeof(usb_txt), "EIN (/KC85/USB)");
+            else       snprintf(usb_txt, sizeof(usb_txt), "USB AUS");
           } else {
-            snprintf(usb_txt, sizeof(usb_txt), "AUS");
+            snprintf(usb_txt, sizeof(usb_txt), "USB AUS");
           }
           snprintf(line, sizeof(line), " %c M052 USB:   %-20s ",
                    (i == sel ? '>' : ' '), usb_txt);
@@ -2892,6 +3180,21 @@ void selectD004DiskImage() {
   }
 }
 
+//########################################################## App-Starter laden #####################################################################################################
+void zurueckZumStarter() {
+
+  //  otadata-Partition suchen
+  const esp_partition_t *find_partition = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+  if (find_partition != NULL) {
+    esp_partition_erase_range(find_partition, 0, find_partition->size);
+  }
+  // Hardware-Neustart
+  delay(500);
+  esp_restart();
+}
+
+
 void setup() {
   Serial.begin(57600);
 
@@ -2923,6 +3226,7 @@ void setup() {
 
   DisplayController.begin();
   DisplayController.setResolution(VGA_400x300_60Hz, 320, 256);
+
   DisplayController.moveScreen(16, 0);   //Korrektur, falls das Bild nicht mittig ist
   setupKCPalette();
   initKC85RenderLUT();
@@ -2944,11 +3248,10 @@ void setup() {
     d004.latch_f4    = 0x00;
   }
 
-  setGIDEEnabled(false); // oder false, falls standardmäßig aus
+  setGIDEEnabled(false);
   KC85_reset();
   loadKC85Config(); // Lädt gespeicherte Konfiguration aus /KC85/CONFIG.INI!
 }
-
 
 
 void loop() {
@@ -2957,14 +3260,31 @@ void loop() {
     return;
   }
 
-
   auto kb = PS2Controller.keyboard();
+  static bool enter_locked = false;
 
   // 1. PS/2-Tastatur & Funktionstasten abfragen
   while (kb->virtualKeyAvailable()) {
     bool down;
     auto vk = kb->getNextVirtualKey(&down);
     if (!down) continue;
+
+    if (vk == fabgl::VK_F7) {                                       // Freier Heap live im OSD & Serial
+      uint32_t free_heap = ESP.getFreeHeap();
+      uint32_t max_block = ESP.getMaxAllocHeap();
+      char heap_msg[40];
+      snprintf(heap_msg, sizeof(heap_msg), "HEAP:%uK MAX:%uK", free_heap / 1024, max_block / 1024);
+      showKC85OSD(heap_msg, 2500);
+      Serial.printf("Heap frei: %u Bytes (%.1f KB) | Max. Block: %u Bytes | Min. frei: %u Bytes\n",
+                    free_heap, free_heap / 1024.0f, max_block, ESP.getMinFreeHeap());
+      continue;
+    }
+
+    if (vk == fabgl::VK_F8 || vk == fabgl::VK_PRINTSCREEN) {
+      String snap = saveKC85Screenshot();
+      showKC85OSD(("SCREENSHOT: " + snap).c_str());
+      continue;
+    }
 
     if (vk == fabgl::VK_F9) {
       openKC85HexMonitor();
@@ -2976,12 +3296,11 @@ void loop() {
       continue;
     }
 
-    if (vk == fabgl::VK_F11) {            //Warmstart + Shift+F11 Kaltstart
+    if (vk == fabgl::VK_F11) {            // Warmstart + Shift+F11 Kaltstart
       if (kb->isVKDown(fabgl::VK_LSHIFT) || kb->isVKDown(fabgl::VK_RSHIFT)) {
-        // Hard-Reset (Kaltstart) OHNE die eingesteckten Module auszuwerfen!
         memset(kc_ram, 0, 65536);
         memset(kc_irm, 0, 65536);
-        for (int i = 0; i < 4; i++) user_slots[i].ctrl = 0x00;
+        for (int i = 0; i < 6; i++) user_slots[i].ctrl = 0x00;
         clearAllUserSlots();
         z80pio_init(&pio);
         pio.port[Z80PIO_PORT_A].output = 0x05;
@@ -2991,8 +3310,10 @@ void loop() {
         *(kc_ram + 0x0028) = 0xC3;
         *(kc_ram + 0x0029) = 0x03;
         *(kc_ram + 0x002A) = 0xF0;
-        gide.enabled = false;
-        m052.enabled = false;
+        printer_enabled = false;
+        gide.enabled    = false;
+        m052.enabled    = false;
+        loadKC85Config(); // Lädt gespeicherte Konfiguration aus /KC85/CONFIG.INI!
       }
       c000_ram_mode = false;
       c000_in_caos  = false;
@@ -3003,22 +3324,37 @@ void loop() {
       continue;
     }
 
-    if (vk == fabgl::VK_F12) {
-      openKC85SDMenu();
+    if (vk == fabgl::VK_F12) {            // Programm laden / Shift+F12 Starter
+      if (kb->isVKDown(fabgl::VK_LSHIFT) || kb->isVKDown(fabgl::VK_RSHIFT)) {
+        zurueckZumStarter();
+      } else {
+        openKC85SDMenu();
+      }
       continue;
     }
 
     // CAPS LOCK (links neben A) schaltet dauerhaft zwischen GROSS und klein um
     if (vk == fabgl::VK_CAPSLOCK) {
       kc_shift_lock = !kc_shift_lock;
-      showKC85OSD(kc_shift_lock ? "CAPS LOCK: GROSS" : "CAPS LOCK: KLEIN");
+      showKC85OSD(kc_shift_lock ? "CAPS LOCK: AUS" : "CAPS LOCK: EIN");
+      continue;
+    }
+
+    // Spiel-Steuertasten (Pfeile + Space) laufen exklusiv über die Echtzeit-Abfrage unten
+    if (vk == fabgl::VK_LEFT || vk == fabgl::VK_RIGHT ||
+        vk == fabgl::VK_UP   || vk == fabgl::VK_DOWN  ||
+        vk == fabgl::VK_SPACE) {
       continue;
     }
 
     uint8_t kc_char = 0;
-    if (vk == fabgl::VK_RETURN || vk == fabgl::VK_KP_ENTER) kc_char = 0x0D;
+    if (vk == fabgl::VK_RETURN || vk == fabgl::VK_KP_ENTER) {
+      if (enter_locked) continue;
+      enter_locked = true;
+      kc_char = 0x0D;
+    }
     else if (vk == fabgl::VK_BACKSPACE) {
-      kc_char = ((pio_a & 0x01) && !d004.enabled) ? 0x01 : 0x7F; // Backspace für Standard und MicroDOS
+      kc_char = ((pio_a & 0x01) && !d004.enabled) ? 0x01 : 0x7F;
     }
     else if (vk == fabgl::VK_HOME)   kc_char = 0x10;
     else if (vk == fabgl::VK_DELETE) kc_char = 0x1F;
@@ -3052,15 +3388,14 @@ void loop() {
   static uint32_t last_us    = micros();
   static int      cycle_debt = 0;
 
-  static uint32_t dbg_ms         = 0;
-  static uint32_t dbg_frames     = 0;
-  static uint32_t dbg_real_irqs  = 0;
-  static uint32_t dbg_cpu_cycles = 0;
-
   uint32_t now_us = micros();
   if ((uint32_t)(now_us - last_us) >= 20000) {
     last_us += 20000;
     if ((uint32_t)(now_us - last_us) > 60000) last_us = now_us;
+
+    if (!kb->isVKDown(fabgl::VK_RETURN) && !kb->isVKDown(fabgl::VK_KP_ENTER)) {
+      enter_locked = false;
+    }
 
     int target_cycles = turbo_mode ? 90000 : 35350;
     int cycles        = cycle_debt;
@@ -3087,15 +3422,12 @@ void loop() {
     static uint8_t prev_held_key = 0;
     static uint8_t hold_ticks    = 0;
     if (kc_key_head != kc_key_tail) {
-      // Nur nächste Taste nachschieben, wenn die vorherige vom KC85 abgeholt wurde (Bit 0 == 0)
-      // oder ein Sicherheits-Timeout (15 Frames = 300 ms) abgelaufen ist
       static uint8_t key_hold_guard = 0;
       if ((kc_ram[key_st] & 0x01) == 0 || ++key_hold_guard >= 15) {
         uint8_t k = kc_key_buf[kc_key_tail];
         kc_key_tail = (kc_key_tail + 1) & 0x0F;
 
         kc_ram[key_ch] = k;
-        //Serial.printf("KEY=%02X | 01F8=%02X | PC=%04X\n", k, kc_ram[0x01F8], cpu.getPC());
         kc_ram[key_st] |= 0x01;
         if (kc_irm) {
           kc_irm[0x37FD] = k;
@@ -3109,30 +3441,31 @@ void loop() {
       if (held_game_key != prev_held_key) {
         prev_held_key = held_game_key;
         hold_ticks    = 0;
-      } else {
-        if (hold_ticks < 255) hold_ticks++;
-      }
-
-      uint8_t repeat_delay = (kc_irm && kc_irm[0x37E0] > 0) ? kc_irm[0x37E0] : 5;
-
-      if (hold_ticks == 0 || (hold_ticks >= repeat_delay)) {
         kc_ram[key_ch] = held_game_key;
         kc_ram[key_st] |= 0x01;
         if (kc_irm) {
           kc_irm[0x37FD] = held_game_key;
           kc_irm[0x37F8] |= 0x01;
         }
+      } else {
+        if (hold_ticks < 255) hold_ticks++;
+        // Ab Frame 2 (40 ms) sofort flüssig wiederholen (ideal für Boulder Dash & Actionspiele)
+        if (hold_ticks >= 15) {
+          kc_ram[key_ch] = held_game_key;
+          kc_ram[key_st] |= 0x01;
+          if (kc_irm) {
+            kc_irm[0x37FD] = held_game_key;
+            kc_irm[0x37F8] |= 0x01;
+          }
+        }
       }
     } else {
-      // WICHTIG: Bit 0 von key_st NICHT sofort löschen! CAOS / ML-DOS setzt Bit 0 selbst zurück,
-      // sobald CALL 0ED71h / KBDS das Zeichen aus (IX+0Dh) abgeholt hat!
       prev_held_key = 0;
       hold_ticks    = 0;
     }
 
     while (cycles < target_cycles) {
-      // Kassetten-Nachlade-Hook für mehrteilige Programme (RST 28H mit UP 0x04 = ISRO / 0x05 = MBIN)
-      if (tape_buf && tape_pos < tape_size && cpu.getPC() == 0x0028) {
+      if (tape_buf && tape_pos < tape_size && (cpu.getPC() == 0x0028 || cpu.getPC() == 0xF003)) {//if (tape_buf && tape_pos < tape_size && cpu.getPC() == 0x0028) {
         uint16_t sp     = cpu.readRegWord(Z80_SP);
         uint16_t ret_pc = *(kc_ram + sp) | (*(kc_ram + sp + 1) << 8);
         uint8_t  up_num = readByte(nullptr, ret_pc);
@@ -3158,7 +3491,6 @@ void loop() {
         }
       }
 
-      // Automatischer Bankswitch für 0xC000-Programme & Autostart-ROMs
       bool has_c000_mod = c000_ram_mode;
       for (int i = 0; i < 6; i++) {
         if (user_slots[i].id_byte == 0x01 && (user_slots[i].ctrl & 0x01)) {
@@ -3182,8 +3514,50 @@ void loop() {
       static int d004_batch = 0;
 
       int step_c = cpu.step();
-      cycles         += step_c;
-      dbg_cpu_cycles += step_c;
+      cycles += step_c;
+
+      // Verlustfreie CTC-Timer-Interrupts für Kanal 0, 1 und 3 (einzeln nacheinander über else if)
+      static uint32_t ctc0_acc = 0;
+      static uint32_t ctc1_acc = 0;
+      static uint32_t ctc3_acc = 0;
+
+      if (ctc0_irq_enabled && ctc0_period_cycles >= 150) ctc0_acc += step_c;
+      else ctc0_acc = 0;
+
+      if (ctc1_irq_enabled && ctc1_period_cycles >= 150) ctc1_acc += step_c;
+      else ctc1_acc = 0;
+
+      if (ctc3_irq_enabled && !ctc3_is_counter && ctc3_period_cycles >= 150) ctc3_acc += step_c;
+      else ctc3_acc = 0;
+
+      /*if (cpu.getIFF1()) {
+        if (ctc0_irq_enabled && ctc0_period_cycles >= 150 && ctc0_acc >= ctc0_period_cycles) {
+          ctc0_acc -= ctc0_period_cycles;
+          cpu.IRQ(ctc_vec_base);          // Kanal 0 = Basis + 0
+        } else if (ctc1_irq_enabled && ctc1_period_cycles >= 150 && ctc1_acc >= ctc1_period_cycles) {
+          ctc1_acc -= ctc1_period_cycles;
+          cpu.IRQ(ctc_vec_base + 2);      // Kanal 1 = Basis + 2
+        } else if (ctc3_irq_enabled && !ctc3_is_counter && ctc3_period_cycles >= 150 && ctc3_acc >= ctc3_period_cycles) {
+          ctc3_acc -= ctc3_period_cycles;
+          cpu.IRQ(ctc_vec_base + 6);      // Kanal 3 = Basis + 6
+        }
+        }*/
+
+      uint16_t cur_pc = cpu.getPC();
+      bool safe_for_irq = cpu.getIFF1() && (cur_pc > 0) && (readByte(nullptr, cur_pc - 1) != 0xFB);
+
+      if (safe_for_irq) {
+        if (ctc0_irq_enabled && ctc0_period_cycles >= 150 && ctc0_acc >= ctc0_period_cycles) {
+          ctc0_acc -= ctc0_period_cycles;
+          cpu.IRQ(ctc_vec_base);          // Kanal 0 = Basis + 0
+        } else if (ctc1_irq_enabled && ctc1_period_cycles >= 150 && ctc1_acc >= ctc1_period_cycles) {
+          ctc1_acc -= ctc1_period_cycles;
+          cpu.IRQ(ctc_vec_base + 2);      // Kanal 1 = Basis + 2
+        } else if (ctc3_irq_enabled && !ctc3_is_counter && ctc3_period_cycles >= 150 && ctc3_acc >= ctc3_period_cycles) {
+          ctc3_acc -= ctc3_period_cycles;
+          cpu.IRQ(ctc_vec_base + 6);      // Kanal 3 = Basis + 6
+        }
+      }
 
       d004_batch += step_c;
       if (d004_batch >= 256 || cycles >= target_cycles) {
@@ -3191,12 +3565,19 @@ void loop() {
         d004_batch = 0;
       }
     }
-
     cycle_debt = cycles - target_cycles;
-
+    // Kaskadierter 50-Hz-Counter auf CTC Kanal 3 (falls Counter-Modus aktiv)
+    if (cpu.getIFF1() && ctc3_irq_enabled && ctc3_is_counter) {
+      if (ctc3_counter > 1) {
+        ctc3_counter--;
+      } else {
+        ctc3_counter = ctc3_tc;
+        cpu.IRQ(ctc_vec_base + 6);
+      }
+    }
     // 1. Regulärer 50-Hz-System-Tick (BI) an CTC Kanal 2
     if (cpu.getIFF1() && ctc2_irq_enabled) {
-      uint8_t vec = ctc.chn[2].int_vector ? ctc.chn[2].int_vector : 0xEC;
+      uint8_t vec = ctc_vec_base + 4;
       if ((pio_a & 0x01) && vec == 0xEC && !d004.enabled) {
         if (ctc.chn[2].control & 0x40) {
           if (ctc.chn[2].down_counter > 1) {
@@ -3204,32 +3585,25 @@ void loop() {
           } else {
             ctc.chn[2].down_counter = ctc.chn[2].constant;
             cpu.IRQ(vec);
-            dbg_real_irqs++;
           }
         } else {
           ctc.chn[2].down_counter = ctc.chn[2].constant;
           cpu.IRQ(vec);
-          dbg_real_irqs++;
         }
       } else if (!d004.enabled) {
-        // Im reinen KC85-CP/M (CPM4.KCC) mit vollen 50 Hz takten -> Prompt-Uhr läuft in Echtzeit!
         static uint8_t cpm_blink_div = 0;
-        if (++cpm_blink_div >= 10) { // ~6 Hz (ruhiges Cursor-Blinken unter CPM4.KCC)
+        if (++cpm_blink_div >= 10) {
           cpm_blink_div = 0;
           cpu.IRQ(vec);
-          dbg_real_irqs++;
         }
       } else {
         static uint8_t dos_irq_div = 0;
         if (++dos_irq_div >= 10) {
           dos_irq_div = 0;
           cpu.IRQ(vec);
-          dbg_real_irqs++;
         }
       }
     }
-
-    // Tondauer herunterzählen und nach Ablauf abschalten
     if (sound_ticks_left > 0) {
       sound_ticks_left--;
       if (sound_ticks_left == 0 && !sound_infinite) {
@@ -3237,45 +3611,17 @@ void loop() {
         kc_tone1.enable(false);
       }
     }
-
     uint32_t now_snd = millis();
-    if (tone0_min_until > 0 && now_snd >= tone0_min_until && last_freq0 > 8000) {
+    if (tone0_min_until > 0 && now_snd >= tone0_min_until) { // && last_freq0 > 8000) {
       tone0_min_until = 0;
       kc_tone0.enable(false);
       last_freq0 = 0;
     }
-    if (tone1_min_until > 0 && now_snd >= tone1_min_until && last_freq1 > 8000) {
+    if (tone1_min_until > 0 && now_snd >= tone1_min_until) { // && last_freq1 > 8000) {
       tone1_min_until = 0;
       kc_tone1.enable(false);
       last_freq1 = 0;
     }
-
     renderKC85Screen();
-
-    /*
-        // --- Debug: FPS, echte IRQs & CPU-Takt (alle 1000 ms) ---
-        uint32_t now_ms = millis();
-        if (dbg_ms == 0) {
-          dbg_ms = now_ms;
-        }
-
-        dbg_frames++;
-
-        if ((uint32_t)(now_ms - dbg_ms) >= 1000) {
-          uint32_t elapsed = now_ms - dbg_ms;
-          float fps = (dbg_frames * 1000.0f) / elapsed;
-          float mhz = (dbg_cpu_cycles / 1000.0f) / elapsed;
-          Serial.printf("FPS: %.1f | CPU: %.2f MHz | IRQs/s: %lu | PIO_A: %02X | IO84: %02X | D004: %s\n",
-                        fps,
-                        mhz,
-                        (unsigned long)dbg_real_irqs,
-                        pio_a,
-                        io84,
-                        d004.cpu_running ? "RUN" : "OFF");
-          dbg_frames     = 0;
-          dbg_real_irqs  = 0;
-          dbg_cpu_cycles = 0;
-          dbg_ms         = now_ms;
-        }*/
   }
 }
