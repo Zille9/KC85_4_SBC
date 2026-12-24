@@ -53,7 +53,6 @@ Lege auf einer FAT32-formatierten SD-Karte den Ordner `/KC85` an:
 │   ├── M052.ROM        # ROM für M052 USB-Host
 │   ├── GIDE.ROM        # ROM für GIDE-Festplatte
 │   └── ...             # Weitere .ROM-Module (z. B. TEXOR, FORTH, M033)
-├── USB/                # Virtueller USB-Stick für das Modul M052
 ├── CPM_C/              # Virtuelles GIDE-CP/M-Laufwerk C: (inkl. Unterordner 1..15)
 ├── CPM_D/              # Virtuelles GIDE-CP/M-Laufwerk D: (inkl. Unterordner 1..15)
 └── ...                 # Eigene .KCC, .SSS, .KCB und .TXT Dateien
